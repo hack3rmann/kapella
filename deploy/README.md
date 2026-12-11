@@ -60,7 +60,34 @@ extendedKeyUsage=clientAuth
 
 В примере новый компьютер называется `worker-a`. Подставьте имя своего узла и запросите у администратора IP мастера. Оно должно быть уникальным в кластере: мастер берёт его из поля CN сертификата и использует в `kapella status` и `kapella worker … --worker`. Воркер сам открывает исходящее TCP-соединение к мастеру. После проверки сертификата мастер регистрирует его автоматически.
 
-### 1. Установите программы и службы на воркере
+### Ubuntu 24.04 и 26.04, amd64
+
+Скопируйте на воркер пакет той же версии, что и мастер. Проверьте синхронизацию часов с помощью `timedatectl status`: при расхождении времени только что выданный сертификат может ещё не вступить в силу. Укажите адрес мастера вместе с портом и уникальное имя воркера. Имя попадёт в сертификат и будет видно в `kapella status`.
+
+```bash
+sudo apt install ./kapella-worker_*_amd64.deb
+read -rp 'IP мастера с портом: ' MASTER_ADDR
+read -rp 'Имя воркера: ' WORKER_NAME
+sudo kapella worker init --master "$MASTER_ADDR" --name "$WORKER_NAME" > worker.csr
+```
+
+Отправьте администратору CA файл `worker.csr`. Ключ остаётся на воркере в `/etc/kapella/tls.key`. При повторном `init` с теми же параметрами используется тот же ключ. Администратор проверяет CN и подписывает запрос с `clientAuth` по инструкции в разделе «Выпуск».
+
+Получите `worker.pem` и `ca.pem`. Сверьте SHA-256 отпечаток CA с администратором по доверенному каналу. Для заданий inverse-CAD настройте доступ к репозиторию по шагу 3 **до активации**.
+
+```bash
+openssl x509 -in ca.pem -noout -fingerprint -sha256
+sudo kapella worker activate --cert worker.pem --ca ca.pem
+systemctl is-active musikant.service kapella-runner.socket
+```
+
+Теперь воркер запускается при загрузке. На мастере проверьте его имя в `kapella status`. Для управления паузой с рабочего стола добавьте пользователя в группу командой `sudo usermod -aG kapella-operators "$(id -un)"`. После следующего входа ему доступны `kapella worker suspend 12h` и `kapella worker resume`.
+
+**Сборка пакета.** На Ubuntu 24.04 amd64 установите Rust версии из `workspace.package.rust-version` и инструменты сборки (`sudo apt install build-essential dpkg-dev python3 cmake pkg-config`). Из корня репозитория запустите `./scripts/build-worker-deb`. Готовый файл появится в `target/debian/`. Для повторного выпуска той же версии увеличьте `DEBIAN_REVISION` (по умолчанию 1). Для обновления установите новый файл через `apt install` и перезапустите `musikant.service` в окне обслуживания. Пакет сохраняет ключи, настройки и состояние.
+
+**Переход с ручной установки.** Дождитесь свободного воркера. Сохраните локальные настройки и проверьте `systemctl cat musikant.service`. Остановите `musikant.service` и `kapella-runner.socket`, установите пакет. Перенесите в резервный каталог старые копии четырёх юнитов из `/etc/systemd/system`, бинарники `kapella` и `musikant` из `/usr/local/bin` и копии правил sysusers, tmpfiles и polkit из шага 1. Перенесите нужные локальные изменения в systemd drop-in. Сохраните `/etc/kapella` и каталоги состояния служб. Выполните `sudo systemctl daemon-reload` и `sudo systemctl reenable --now musikant.service`. Проверьте `systemctl show -p FragmentPath musikant.service`, `command -v kapella` и регистрацию на мастере. Действующие сертификаты можно использовать до их плановой ротации.
+
+### 1. Ручная установка программ и служб на воркере
 
 Понадобятся Linux с systemd и polkit, Bash, OpenSSL, доступ к мастеру по TCP 4700 и синхронизированные часы. На машине сборки из корня **той же версии Kapella, что и на мастере**, выполните `cargo build --release --locked -p kapella -p musikant` для архитектуры и версии Linux воркера. Перенесите на воркер `target/release/{kapella,musikant}` и каталог `deploy/`, сохранив структуру. Команды ниже выполняются на воркере из каталога с этими файлами.
 

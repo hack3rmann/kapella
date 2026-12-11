@@ -1,0 +1,11 @@
+Source: kapella
+Section: admin
+Priority: optional
+Maintainer: Kapella maintainers <noreply@users.noreply.github.com>
+
+Package: kapella-worker
+Architecture: amd64
+Depends: ${shlibs:Depends}, systemd, polkitd, openssl, bash, util-linux, diffutils, tar, gzip
+Description: Kapella distributed job worker and operator CLI
+ Runs dataset jobs under a dedicated account and connects to the
+ Kapella coordinator using mutual TLS.

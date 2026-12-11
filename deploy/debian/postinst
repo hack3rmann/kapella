@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    systemd-sysusers musikant.conf
+    systemd-tmpfiles --create kapella-worker.conf
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+    fi
+fi

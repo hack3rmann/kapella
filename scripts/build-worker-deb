@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run in an amd64 Ubuntu 24.04 build environment (see deploy/README.md).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source /etc/os-release
+if [[ $ID != ubuntu || $VERSION_ID != 24.04 || $(dpkg --print-architecture) != amd64 ]]; then
+    echo "Build kapella-worker in Ubuntu 24.04 amd64 for the supported glibc baseline." >&2
+    exit 1
+fi
+
+root=$PWD
+out=$root/target/debian
+mkdir -p "$out"
+stage=$(mktemp -d "$out/.worker.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+pkg=$stage/kapella-worker
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+version="${version}-${DEBIAN_REVISION:-1}"
+dpkg --validate-version "$version"
+cargo build --target-dir target --release --locked -p kapella -p musikant
+install -d "$pkg/usr/bin" "$pkg/DEBIAN" "$pkg/usr/lib/systemd/system"
+install -s -m 0755 target/release/{kapella,musikant} "$pkg/usr/bin/"
+for unit in musikant.service kapella-runner.socket kapella-runner@.service kapella-work.slice; do
+    sed 's|^ExecStart=/usr/local/bin/|ExecStart=/usr/bin/|' "deploy/systemd/$unit" > "$pkg/usr/lib/systemd/system/$unit"
+done
+install -Dm0644 deploy/sysusers.d/musikant.conf "$pkg/usr/lib/sysusers.d/musikant.conf"
+install -Dm0644 deploy/tmpfiles.d/kapella-worker.conf "$pkg/usr/lib/tmpfiles.d/kapella-worker.conf"
+install -Dm0644 deploy/polkit-1/rules.d/60-kapella-runner.rules "$pkg/usr/share/polkit-1/rules.d/60-kapella-runner.rules"
+install -m0755 deploy/debian/{postinst,prerm,postrm} "$pkg/DEBIAN/"
+
+# Derive runtime library constraints from the actual stripped ELF files.
+cd "$stage"
+mkdir debian
+cp "$root/deploy/debian/control" debian/control
+libs=$(dpkg-shlibdeps -O -e"$pkg/usr/bin/kapella" -e"$pkg/usr/bin/musikant")
+dpkg-gencontrol -v"$version" -pkapella-worker -P"$pkg" -l"$root/deploy/debian/changelog" -T/dev/stdin <<< "$libs"
+artifact="kapella-worker_${version}_amd64.deb"
+dpkg-deb --root-owner-group --build "$pkg" "$stage/$artifact"
+mv -fT "$stage/$artifact" "$out/$artifact"
+echo "$out/$artifact"

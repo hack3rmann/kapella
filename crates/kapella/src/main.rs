@@ -5,6 +5,8 @@ use kapella_job_info::{IpcRequest, IpcResponse};
 use kapella_runtime_dir::runtime_dir;
 use std::{
     io,
+    net::SocketAddr,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
 };
 use tokio::net::UnixStream;
@@ -51,7 +53,25 @@ async fn main() {
             command: EnvCommand::Rebuild { id },
         } => IpcRequest::RebuildEnv { id },
         ArgCommand::Worker { worker, action } => {
+            let mut enroll = std::process::Command::new("/bin/bash");
+            enroll.args(["-c", include_str!("worker-enroll.bash"), "kapella worker"]);
             let duration = match action {
+                WorkerAction::Init { master, name } => {
+                    assert!(
+                        worker.is_none() && args.socket.is_none(),
+                        "worker init runs locally"
+                    );
+                    let error = enroll.args(["init", &master.to_string(), &name]).exec();
+                    panic!("start worker init: {}", error.chain());
+                }
+                WorkerAction::Activate { cert, ca } => {
+                    assert!(
+                        worker.is_none() && args.socket.is_none(),
+                        "worker activate runs locally"
+                    );
+                    let error = enroll.arg("activate").arg(cert).arg(ca).exec();
+                    panic!("start worker activate: {}", error.chain());
+                }
                 WorkerAction::Suspend { duration } => Some(duration),
                 WorkerAction::Resume => None,
             };
@@ -191,6 +211,20 @@ enum ArgCommand {
 
 #[derive(Subcommand, Debug)]
 enum WorkerAction {
+    /// Configure a local worker and print its certificate signing request
+    Init {
+        #[arg(long)]
+        master: SocketAddr,
+        #[arg(long)]
+        name: String,
+    },
+    /// Install signed client credentials and enable the local worker service
+    Activate {
+        #[arg(long)]
+        cert: PathBuf,
+        #[arg(long)]
+        ca: PathBuf,
+    },
     Suspend {
         #[arg(default_value = "12h", value_parser = humantime::parse_duration)]
         duration: std::time::Duration,

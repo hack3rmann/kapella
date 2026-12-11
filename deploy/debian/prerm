@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if [ "$1" = remove ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl stop musikant.service kapella-runner.socket kapella-work.slice
+    fi
+    systemctl disable musikant.service
+fi
