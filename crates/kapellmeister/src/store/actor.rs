@@ -237,6 +237,7 @@ async fn start_job(
         Dataset::from_patterns(
             &loaded.toml_dir,
             &loaded.manifest.job.dataset,
+            true,
             cancel.child_token(),
         )
         .await,
@@ -246,25 +247,19 @@ async fn start_job(
 
     let job_id = until_cancel(
         cancel.child_token(),
-        store.create_job(&NewJob {
-            logical_id: loaded.manifest.id.clone(),
-            command: loaded.manifest.job.command.clone(),
-            env_id: loaded.manifest.env.id.clone(),
-            env_setup_name: loaded.setup_name.clone(),
-            env_setup: loaded.setup_script.clone(),
-            env_fingerprint: loaded.env_fingerprint.clone(),
-            env_vars: loaded.manifest.env.variables.clone(),
-            outputs: loaded.manifest.job.outputs.clone(),
-            toml_dir: loaded.toml_dir.clone(),
-            results_root: loaded.results_root.clone(),
-        }),
-    )
-    .await?;
-
-    until_cancel(
-        cancel.child_token(),
-        store.insert_items(
-            job_id,
+        store.create_job(
+            &NewJob {
+                logical_id: loaded.manifest.id.clone(),
+                command: loaded.manifest.job.command.clone(),
+                env_id: loaded.manifest.env.id.clone(),
+                env_setup_name: loaded.setup_name.clone(),
+                env_setup: loaded.setup_script.clone(),
+                env_fingerprint: loaded.env_fingerprint.clone(),
+                env_vars: loaded.manifest.env.variables.clone(),
+                outputs: loaded.manifest.job.outputs.clone(),
+                toml_dir: loaded.toml_dir.clone(),
+                results_root: loaded.results_root.clone(),
+            },
             items.into_iter().map(|item| (item.path, item.rel_path)),
         ),
     )
@@ -286,8 +281,15 @@ async fn add_patterns(
         .await?
         .ok_or_else(|| JobError::NoActiveJob { id: id.clone() })?;
 
-    let dataset =
-        map_dataset(Dataset::from_patterns(&job.toml_dir, &patterns, cancel.child_token()).await)?;
+    let dataset = map_dataset(
+        Dataset::from_patterns(
+            &job.toml_dir,
+            &patterns,
+            job.relative_results,
+            cancel.child_token(),
+        )
+        .await,
+    )?;
     let items = dataset.into_items();
     let inserted = until_cancel(
         cancel.child_token(),

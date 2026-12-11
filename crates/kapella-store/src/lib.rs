@@ -20,6 +20,12 @@ pub enum StoreError {
         #[source]
         source: std::io::Error,
     },
+    #[error("both {first} and {second} map to results/{key}")]
+    ResultCollision {
+        first: String,
+        second: String,
+        key: String,
+    },
     #[error("missing job {job_id} for item {item_id}")]
     MissingJob { job_id: i64, item_id: i64 },
     #[error("unknown job status: {0}")]
@@ -117,6 +123,7 @@ pub struct JobRecord {
     pub outputs: Vec<String>,
     pub toml_dir: PathBuf,
     pub results_root: PathBuf,
+    pub relative_results: bool,
     pub status: JobStatus,
 }
 
@@ -197,11 +204,9 @@ impl Store {
         )
         .execute(&mut self.conn)
         .await;
-        let _ = sqlx::query(
-            "ALTER TABLE jobs ADD COLUMN env_fingerprint TEXT NOT NULL DEFAULT ''",
-        )
-        .execute(&mut self.conn)
-        .await;
+        let _ = sqlx::query("ALTER TABLE jobs ADD COLUMN env_fingerprint TEXT NOT NULL DEFAULT ''")
+            .execute(&mut self.conn)
+            .await;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS items (
@@ -224,28 +229,45 @@ impl Store {
         sqlx::query("CREATE INDEX IF NOT EXISTS items_status_idx ON items(status);")
             .execute(&mut self.conn)
             .await?;
+        let has_layout: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='result_layout')",
+        )
+        .fetch_one(&mut self.conn)
+        .await?;
+        if !has_layout {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN result_layout INTEGER NOT NULL DEFAULT 1")
+                .execute(&mut self.conn)
+                .await?;
+        }
+        sqlx::query("CREATE INDEX IF NOT EXISTS item_result_keys ON items(job_id, rel_path)")
+            .execute(&mut self.conn)
+            .await?;
         Ok(())
     }
 
     pub async fn resume_leased(&mut self) -> Result<u64> {
-        let result = sqlx::query(
-            "UPDATE items SET status = ?1, leased_at = NULL WHERE status = ?2",
-        )
-        .bind(ItemStatus::Pending.as_str())
-        .bind(ItemStatus::Leased.as_str())
-        .execute(&mut self.conn)
-        .await?;
+        let result =
+            sqlx::query("UPDATE items SET status = ?1, leased_at = NULL WHERE status = ?2")
+                .bind(ItemStatus::Pending.as_str())
+                .bind(ItemStatus::Leased.as_str())
+                .execute(&mut self.conn)
+                .await?;
         Ok(result.rows_affected())
     }
 
-    pub async fn create_job(&mut self, job: &NewJob) -> Result<i64> {
+    pub async fn create_job(
+        &mut self,
+        job: &NewJob,
+        items: impl IntoIterator<Item = (PathBuf, String)>,
+    ) -> Result<i64> {
+        let mut tx = self.conn.begin().await?;
         let now = now_secs();
         let result = sqlx::query(
             r#"
             INSERT INTO jobs (
                 logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint,
-                env_vars_json, outputs_json, toml_dir, results_root, status, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                env_vars_json, outputs_json, toml_dir, results_root, status, created_at, result_layout
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 2)
             "#,
         )
         .bind(&job.logical_id)
@@ -260,23 +282,29 @@ impl Store {
         .bind(job.results_root.to_string_lossy().as_ref())
         .bind(JobStatus::Active.as_str())
         .bind(now)
-        .execute(&mut self.conn)
+        .execute(&mut *tx)
         .await?;
-        Ok(result.last_insert_rowid())
+        let id = result.last_insert_rowid();
+        Self::write_items(&mut tx, id, items, true).await?;
+        tx.commit().await?;
+        Ok(id)
     }
 
     pub async fn active_job(&mut self) -> Result<Option<JobRecord>> {
         self.query_job(
-            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status
+            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout
              FROM jobs WHERE status = ?1 ORDER BY id DESC LIMIT 1",
             &[JobStatus::Active.as_str()],
         )
         .await
     }
 
-    pub async fn active_job_by_logical_id(&mut self, logical_id: &str) -> Result<Option<JobRecord>> {
+    pub async fn active_job_by_logical_id(
+        &mut self,
+        logical_id: &str,
+    ) -> Result<Option<JobRecord>> {
         let row = sqlx::query(
-            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status
+            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout
              FROM jobs WHERE status = ?1 AND logical_id = ?2 ORDER BY id DESC LIMIT 1",
         )
         .bind(JobStatus::Active.as_str())
@@ -298,7 +326,7 @@ impl Store {
 
     pub async fn job(&mut self, job_id: i64) -> Result<Option<JobRecord>> {
         let row = sqlx::query(
-            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status
+            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout
              FROM jobs WHERE id = ?1",
         )
         .bind(job_id)
@@ -313,14 +341,57 @@ impl Store {
         job_id: i64,
         items: impl IntoIterator<Item = (PathBuf, String)>,
     ) -> Result<u64> {
+        let mut tx = self.conn.begin().await?;
+        let relative: bool = sqlx::query_scalar("SELECT result_layout=2 FROM jobs WHERE id=?")
+            .bind(job_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let inserted = Self::write_items(&mut tx, job_id, items, relative).await?;
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    async fn write_items(
+        conn: &mut SqliteConnection,
+        job_id: i64,
+        items: impl IntoIterator<Item = (PathBuf, String)>,
+        relative: bool,
+    ) -> Result<u64> {
         let mut inserted = 0u64;
         for (path, rel_path) in items {
+            if relative {
+                let source = path.to_string_lossy();
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM items WHERE job_id=? AND path=?)",
+                )
+                .bind(job_id)
+                .bind(source.as_ref())
+                .fetch_one(&mut *conn)
+                .await?
+                {
+                    continue;
+                }
+                if let Some(first) = sqlx::query_scalar(
+                    "SELECT path FROM items WHERE job_id=? AND rel_path=? LIMIT 1",
+                )
+                .bind(job_id)
+                .bind(&rel_path)
+                .fetch_optional(&mut *conn)
+                .await?
+                {
+                    return Err(StoreError::ResultCollision {
+                        first,
+                        second: source.into_owned(),
+                        key: rel_path,
+                    });
+                }
+            }
             let result = sqlx::query(INSERT_ITEM_SQL)
                 .bind(job_id)
                 .bind(path.to_string_lossy().as_ref())
                 .bind(&rel_path)
                 .bind(ItemStatus::Pending.as_str())
-                .execute(&mut self.conn)
+                .execute(&mut *conn)
                 .await?;
             inserted += result.rows_affected();
         }
@@ -351,15 +422,13 @@ impl Store {
         };
 
         let now = now_secs();
-        sqlx::query(
-            "UPDATE items SET status = ?1, leased_at = ?2 WHERE id = ?3 AND status = ?4",
-        )
-        .bind(ItemStatus::Leased.as_str())
-        .bind(now)
-        .bind(item.id)
-        .bind(ItemStatus::Pending.as_str())
-        .execute(&mut self.conn)
-        .await?;
+        sqlx::query("UPDATE items SET status = ?1, leased_at = ?2 WHERE id = ?3 AND status = ?4")
+            .bind(ItemStatus::Leased.as_str())
+            .bind(now)
+            .bind(item.id)
+            .bind(ItemStatus::Pending.as_str())
+            .execute(&mut self.conn)
+            .await?;
         item.status = ItemStatus::Leased;
 
         let Some(job) = self.job(item.job_id).await? else {
@@ -373,14 +442,12 @@ impl Store {
     }
 
     pub async fn requeue_item(&mut self, item_id: i64) -> Result<()> {
-        sqlx::query(
-            "UPDATE items SET status = ?1, leased_at = NULL WHERE id = ?2 AND status = ?3",
-        )
-        .bind(ItemStatus::Pending.as_str())
-        .bind(item_id)
-        .bind(ItemStatus::Leased.as_str())
-        .execute(&mut self.conn)
-        .await?;
+        sqlx::query("UPDATE items SET status = ?1, leased_at = NULL WHERE id = ?2 AND status = ?3")
+            .bind(ItemStatus::Pending.as_str())
+            .bind(item_id)
+            .bind(ItemStatus::Leased.as_str())
+            .execute(&mut self.conn)
+            .await?;
         Ok(())
     }
 
@@ -461,10 +528,7 @@ impl Store {
             }
         }
 
-        counts.active_job = self
-            .active_job()
-            .await?
-            .map(|job| job.logical_id);
+        counts.active_job = self.active_job().await?.map(|job| job.logical_id);
         Ok(counts)
     }
 }
@@ -485,6 +549,7 @@ fn job_from_row(row: &SqliteRow) -> Result<JobRecord> {
         outputs: serde_json::from_str(&outputs_json)?,
         toml_dir: PathBuf::from(row.try_get::<String, _>("toml_dir")?),
         results_root: PathBuf::from(row.try_get::<String, _>("results_root")?),
+        relative_results: row.try_get::<i64, _>("result_layout")? == 2,
         status: JobStatus::parse(&status)?,
     })
 }
@@ -494,4 +559,61 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    async fn database() -> Result<Store> {
+        let conn = SqliteConnection::connect("sqlite::memory:").await?;
+        let mut store = Store { conn };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    fn job() -> NewJob {
+        NewJob {
+            logical_id: "example".into(),
+            command: "true".into(),
+            env_id: "test".into(),
+            env_setup_name: "setup.bash".into(),
+            env_setup: ":".into(),
+            env_fingerprint: "test".into(),
+            env_vars: HashMap::new(),
+            outputs: vec![],
+            toml_dir: "/job".into(),
+            results_root: "/job/results".into(),
+        }
+    }
+
+    fn item(p: &str) -> (PathBuf, String) {
+        (
+            PathBuf::from(p),
+            Path::new(p)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn result_conflicts_roll_back_start_and_add() -> Result<()> {
+        let mut store = database().await?;
+        assert!(matches!(
+            store
+                .create_job(&job(), [item("x.off"), item("x.stl")])
+                .await,
+            Err(StoreError::ResultCollision { .. })
+        ));
+        assert!(store.active_job().await?.is_none());
+        let id = store.create_job(&job(), [item("x.off")]).await?;
+        assert!(matches!(
+            store.insert_items(id, [item("y.off"), item("x.stl")]).await,
+            Err(StoreError::ResultCollision { .. })
+        ));
+        assert_eq!(store.status().await?.pending, 1);
+        assert_eq!(store.insert_items(id, [item("x.off")]).await?, 0);
+        Ok(())
+    }
 }

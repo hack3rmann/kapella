@@ -24,6 +24,8 @@ pub enum DatasetError {
         #[source]
         source: std::io::Error,
     },
+    #[error("invalid result path for {0}")]
+    InvalidResultPath(PathBuf),
     #[error("cancelled")]
     Cancelled,
 }
@@ -46,6 +48,7 @@ impl Dataset {
     pub async fn from_patterns(
         root: &Path,
         patterns: impl IntoIterator<Item = impl AsRef<str>>,
+        relative_results: bool,
         cancel: CancellationToken,
     ) -> Result<Self, DatasetError> {
         let mut seen = HashSet::new();
@@ -73,6 +76,7 @@ impl Dataset {
             {
                 return Err(DatasetError::Outside(full_pattern));
             }
+            let base = collection_base(root, Path::new(pattern));
             let mut entries = glob(&full_pattern.to_string_lossy())?;
             loop {
                 let entry = select! {
@@ -106,13 +110,30 @@ impl Dataset {
                     continue;
                 }
 
-                let result_key = match abs.strip_prefix(root) {
-                    // Keep the external and job-local namespaces disjoint.
-                    Ok(rel) if rel.starts_with("absolute") || rel.starts_with("local") => {
-                        Path::new("local").join(rel)
+                let result_key = if relative_results {
+                    let rel = path
+                        .strip_prefix(&base)
+                        .map_err(|_| DatasetError::InvalidResultPath(path.clone()))?;
+                    let stem = rel
+                        .file_stem()
+                        .ok_or_else(|| DatasetError::InvalidResultPath(path.clone()))?;
+                    if !crate::job_files::relative(Path::new(stem)) {
+                        return Err(DatasetError::InvalidResultPath(path));
                     }
-                    Ok(rel) => rel.to_owned(),
-                    Err(_) => Path::new("absolute").join(abs.strip_prefix("/").unwrap()),
+                    let key = rel.with_file_name(stem);
+                    if !crate::job_files::relative(&key) || key.to_str().is_none() {
+                        return Err(DatasetError::InvalidResultPath(path));
+                    }
+                    key
+                } else {
+                    match abs.strip_prefix(root) {
+                        // Keep the external and job-local namespaces disjoint.
+                        Ok(rel) if rel.starts_with("absolute") || rel.starts_with("local") => {
+                            Path::new("local").join(rel)
+                        }
+                        Ok(rel) => rel.to_owned(),
+                        Err(_) => Path::new("absolute").join(abs.strip_prefix("/").unwrap()),
+                    }
                 };
                 pending.push_back(DatasetItem {
                     path: abs,
@@ -139,5 +160,56 @@ impl Dataset {
             items.push(item);
         }
         items
+    }
+}
+
+fn collection_base(job: &Path, pattern: &Path) -> PathBuf {
+    let mut prefix = PathBuf::new();
+    for component in pattern.components() {
+        if component
+            .as_os_str()
+            .to_string_lossy()
+            .contains(['*', '?', '['])
+        {
+            return job.join(prefix);
+        }
+        prefix.push(component);
+    }
+    job.join(pattern.parent().unwrap_or(Path::new("")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[tokio::test]
+    async fn result_keys_follow_first_matching_pattern() {
+        let temp = cap_tempfile::tempdir(cap_std::ambient_authority()).unwrap();
+        let root = std::fs::canonicalize(format!("/proc/self/fd/{}", temp.as_raw_fd())).unwrap();
+        temp.create_dir_all("data/group").unwrap();
+        temp.write("data/group/part.v2.off", b"mesh").unwrap();
+        let absolute = root.join("data/group/part.v2.off");
+        for (patterns, relative, key) in [
+            (
+                vec!["data/**/*.off", absolute.to_str().unwrap()],
+                true,
+                "group/part.v2",
+            ),
+            (
+                vec![absolute.to_str().unwrap(), "data/**/*.off"],
+                true,
+                "part.v2",
+            ),
+            (vec!["data/*/part.??.[oO]ff"], true, "group/part.v2"),
+            (vec!["data/**/*.off"], false, "data/group/part.v2.off"),
+        ] {
+            let items = Dataset::from_patterns(&root, patterns, relative, CancellationToken::new())
+                .await
+                .unwrap()
+                .into_items();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].rel_path, key);
+        }
     }
 }
