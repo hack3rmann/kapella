@@ -1,3 +1,4 @@
+use crate::job_files::external_dataset_root;
 use futures::StreamExt;
 use glob_async::glob;
 use std::{
@@ -11,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Error)]
 pub enum DatasetError {
+    #[error("dataset path outside allowed input directories: {0}")]
+    Outside(PathBuf),
     #[error(transparent)]
     Glob(#[from] glob_async::PatternError),
     #[error(transparent)]
@@ -54,13 +57,23 @@ impl Dataset {
             }
 
             let pattern = pattern.as_ref();
-            let full_pattern = if Path::new(pattern).is_absolute() {
-                pattern.to_string()
+            let full_pattern = root.join(pattern);
+            let external = external_dataset_root();
+            let input_root = if full_pattern.starts_with(root) {
+                root
             } else {
-                root.join(pattern).to_string_lossy().into_owned()
+                external
+                    .as_deref()
+                    .filter(|dir| full_pattern.starts_with(dir))
+                    .ok_or_else(|| DatasetError::Outside(full_pattern.clone()))?
             };
-
-            let mut entries = glob(&full_pattern)?;
+            if full_pattern
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            {
+                return Err(DatasetError::Outside(full_pattern));
+            }
+            let mut entries = glob(&full_pattern.to_string_lossy())?;
             loop {
                 let entry = select! {
                     _ = cancel.cancelled() => return Err(DatasetError::Cancelled),
@@ -70,29 +83,40 @@ impl Dataset {
                     break;
                 };
                 let path = entry?;
-                if !fs::metadata(&path).await.map(|m| m.is_file()).unwrap_or(false) {
+                if !fs::metadata(&path)
+                    .await
+                    .map(|m| m.is_file())
+                    .unwrap_or(false)
+                {
                     continue;
                 }
 
-                let abs = fs::canonicalize(&path).await.map_err(|source| {
-                    DatasetError::Canonicalize {
-                        path: path.clone(),
-                        source,
-                    }
-                })?;
+                let abs =
+                    fs::canonicalize(&path)
+                        .await
+                        .map_err(|source| DatasetError::Canonicalize {
+                            path: path.clone(),
+                            source,
+                        })?;
 
+                if !abs.starts_with(input_root) {
+                    return Err(DatasetError::Outside(abs));
+                }
                 if !seen.insert(abs.clone()) {
                     continue;
                 }
 
-                let rel_path = abs
-                    .strip_prefix(root)
-                    .map(|rel| rel.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| abs.to_string_lossy().into_owned());
-
+                let result_key = match abs.strip_prefix(root) {
+                    // Keep the external and job-local namespaces disjoint.
+                    Ok(rel) if rel.starts_with("absolute") || rel.starts_with("local") => {
+                        Path::new("local").join(rel)
+                    }
+                    Ok(rel) => rel.to_owned(),
+                    Err(_) => Path::new("absolute").join(abs.strip_prefix("/").unwrap()),
+                };
                 pending.push_back(DatasetItem {
                     path: abs,
-                    rel_path,
+                    rel_path: result_key.to_string_lossy().into_owned(),
                 });
             }
         }

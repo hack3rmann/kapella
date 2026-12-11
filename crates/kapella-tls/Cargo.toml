@@ -1,0 +1,11 @@
+[package]
+name = "kapella-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+x509-parser = "0.18"

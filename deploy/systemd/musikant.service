@@ -1,0 +1,20 @@
+[Unit]
+Description=Kapella worker transport
+Wants=network-online.target
+Requires=kapella-runner.socket
+After=network-online.target kapella-runner.socket
+
+[Service]
+User=musikant
+Group=musikant
+EnvironmentFile=/etc/kapella/musikant.env
+LoadCredential=tls.key:/etc/kapella/tls.key
+ExecStart=/usr/local/bin/musikant --master ${KAPELLA_MASTER} --tls-ca /etc/kapella/ca.pem --tls-cert /etc/kapella/tls.pem --tls-key %d/tls.key
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

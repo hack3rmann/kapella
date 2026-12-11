@@ -21,3 +21,4 @@ clap.workspace = true
 tar = "0.4.44"
 flate2 = "1.1.5"
 thiserror = "2.0.17"
+kapella-tls = { path = "../kapella-tls" }

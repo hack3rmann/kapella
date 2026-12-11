@@ -1,0 +1,10 @@
+[Unit]
+Description=Kapella job executor socket
+
+[Socket]
+ListenStream=/run/kapella-runner.sock
+Accept=yes
+SocketUser=musikant
+SocketMode=0600
+RemoveOnStop=yes
+MaxConnections=1

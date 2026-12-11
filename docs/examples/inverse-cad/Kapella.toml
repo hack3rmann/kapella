@@ -1,0 +1,24 @@
+id = "inverse-cad-v7-3"
+
+[env]
+id = "inverse-cad-v7-3"
+setup = "setup.bash"
+
+[job]
+dataset = ["/mnt/GraphicsData/models/Crankcase.obj"]
+command = '''
+set -euo pipefail
+out="$KAPELLA_WORKDIR/out"
+mkdir -p "$out"
+cd /opt/gml_private/side_projects/inverse_CAD
+if ! ./icad_opt run "$KAPELLA_ITEM" "$KAPELLA_ENV/config.blk" -o "$out" --metrics full >"$out/log.txt" 2>&1; then
+    tail -c 8192 "$out/log.txt" >&2
+    exit 1
+fi
+if ! grep -Fxq 'status,ok' "$out/metrics.csv"; then
+    grep '^status,' "$out/metrics.csv" >&2 || true
+    tail -c 8192 "$out/log.txt" >&2
+    exit 1
+fi
+'''
+outputs = ["out/res.csg", "out/metrics.csv", "out/generations.csv", "out/postprocess.csv", "out/log.txt"]

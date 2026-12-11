@@ -1,5 +1,5 @@
 use crate::{
-    archive::{pack_file_to_tar_gz, safe_item_key, unpack_tar_gz},
+    archive::{pack_file_to_tar_gz, unpack_tar_gz},
     config::DEFAULT_MUSIC_PORT,
     store::{ItemResult, LeasedWork},
 };
@@ -41,6 +41,7 @@ enum MusicError {
 }
 
 pub async fn listen(
+    tls: kapella_tls::TlsAcceptor,
     cancel: CancellationToken,
     work_rx: Receiver<LeasedWork>,
     result_tx: Sender<ItemResult>,
@@ -65,8 +66,9 @@ pub async fn listen(
             }
         };
 
-        info!(?peer, "musikant connected");
         set.spawn(handle_music(
+            tls.clone(),
+            peer,
             cancel.child_token(),
             stream,
             work_rx.clone(),
@@ -84,11 +86,23 @@ pub async fn listen(
 }
 
 async fn handle_music(
+    tls: kapella_tls::TlsAcceptor,
+    peer: SocketAddr,
     cancel: CancellationToken,
-    mut stream: TcpStream,
+    stream: TcpStream,
     work_rx: Receiver<LeasedWork>,
     result_tx: Sender<ItemResult>,
 ) -> Result<(), MusicError> {
+    let mut stream = select! {
+        _ = cancel.cancelled() => return Ok(()),
+        result = tokio::time::timeout(kapella_tls::HANDSHAKE_TIMEOUT, tls.accept(stream)) =>
+            result.map_err(io::Error::other)??,
+    };
+    kapella_tls::verify_role(
+        stream.get_ref().1.peer_certificates(),
+        kapella_tls::Peer::Worker,
+    )?;
+    info!(?peer, "authenticated worker");
     loop {
         let work = select! {
             _ = cancel.cancelled() => return Ok(()),
@@ -107,12 +121,29 @@ async fn handle_music(
         let input_archive = staging_dir().join(format!("km-{}-{}-in.tar.gz", job.id, item.id));
         let output_archive = staging_dir().join(format!("km-{}-{}-out.tar.gz", job.id, item.id));
 
-        let archive_len = tokio::task::spawn_blocking({
+        let packed = tokio::task::spawn_blocking({
+            let root = job.toml_dir.clone();
             let source = item.path.clone();
             let archive = input_archive.clone();
-            move || pack_file_to_tar_gz(&source, &archive)
+            move || pack_file_to_tar_gz(&root, &source, &archive)
         })
-        .await??;
+        .await?;
+        let archive_len = match packed {
+            Ok(len) => len,
+            Err(error) => {
+                let _ = fs::remove_file(&input_archive).await;
+                result_tx
+                    .send_async(ItemResult::Complete {
+                        item_id: item.id,
+                        status: ItemStatus::Failed,
+                        exit_code: -1,
+                        stderr: error.chain().to_string(),
+                        result_dir: None,
+                    })
+                    .await?;
+                continue;
+            }
+        };
 
         let item_name = item
             .path
@@ -187,6 +218,12 @@ async fn handle_music(
             }
         };
 
+        if result.id != header.id {
+            result_tx
+                .send_async(ItemResult::Requeue { item_id: item.id })
+                .await?;
+            return Err(io::Error::other("unexpected result id").into());
+        }
         let mut result_dir = None;
         let mut final_status = if result.exit_code == 0 {
             ItemStatus::Done
@@ -198,11 +235,13 @@ async fn handle_music(
             let recv = stream_to_file(&mut stream, &output_archive, len).await;
             match recv {
                 Ok(()) => {
-                    let dest = job.results_root.join(safe_item_key(&item.rel_path));
+                    let dest = job.results_root.join(&item.rel_path);
                     let unpack = tokio::task::spawn_blocking({
                         let archive = output_archive.clone();
-                        let dest = dest.clone();
-                        move || unpack_tar_gz(&archive, &dest)
+                        let root = job.toml_dir.clone();
+                        let key = item.rel_path.clone();
+                        let outputs = job.outputs.clone();
+                        move || unpack_tar_gz(&archive, &root, key.as_ref(), &outputs)
                     })
                     .await;
 

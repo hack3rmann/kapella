@@ -3,30 +3,52 @@ use clap::{Parser, Subcommand};
 use display_error_chain::ErrorChainExt as _;
 use kapella_job_info::{IpcRequest, IpcResponse};
 use kapella_runtime_dir::runtime_dir;
-use std::path::PathBuf;
-use tokio::net::UnixSocket;
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+use tokio::net::UnixStream;
+
+const SYSTEM_SOCKET: &str = "/run/kapella/ipc.sock";
+
+async fn connect<'a>(
+    explicit: Option<&'a Path>,
+    personal: &'a Path,
+    system: &'a Path,
+) -> Result<UnixStream, (&'a Path, io::Error)> {
+    let first = explicit.unwrap_or(personal);
+    match UnixStream::connect(first).await {
+        Ok(stream) => Ok(stream),
+        Err(e) if explicit.is_none() && first != system && e.kind() == io::ErrorKind::NotFound => {
+            UnixStream::connect(system).await.map_err(|e| (system, e))
+        }
+        Err(e) => Err((first, e)),
+    }
+}
 
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
 
-    let sock = runtime_dir().join("ipc.sock");
-    let mut ipc = UnixSocket::new_stream()
-        .unwrap_or_else(|error| {
-            panic!("failed to create unix socket: {}", error.chain());
-        })
-        .connect(&sock)
-        .await
-        .unwrap_or_else(|error| {
-            panic!(
-                "failed to connect to kapellmeister ipc socket ({}): {}",
-                sock.display(),
-                error.chain()
-            );
-        });
+    let mut ipc = connect(
+        args.socket.as_deref(),
+        &runtime_dir().join("ipc.sock"),
+        Path::new(SYSTEM_SOCKET),
+    )
+    .await
+    .unwrap_or_else(|(path, error)| {
+        panic!(
+            "failed to connect to kapellmeister ipc socket ({}): {}",
+            path.display(),
+            error.chain()
+        )
+    });
 
     let request = match args.command {
-        ArgCommand::Start { job } => IpcRequest::StartJob { job_dir: job },
+        ArgCommand::Start { job } => IpcRequest::StartJob {
+            job_dir: std::path::absolute(job)
+                .unwrap_or_else(|e| panic!("job directory: {}", e.chain())),
+        },
         ArgCommand::Add { id, patterns } => IpcRequest::AddPatterns { id, patterns },
         ArgCommand::Status => IpcRequest::Status,
     };
@@ -75,6 +97,10 @@ async fn main() {
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
+    /// Use this socket exclusively. By default, try the personal socket first, then
+    /// /run/kapella/ipc.sock if the personal socket is missing.
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
     #[command(subcommand)]
     command: ArgCommand,
 }
@@ -91,9 +117,60 @@ enum ArgCommand {
     Add {
         /// Job id from Kapella.toml
         id: String,
-        /// Glob patterns relative to the job directory
+        /// Absolute dataset patterns or patterns relative to the job directory
         patterns: Vec<String>,
     },
     /// Show queue status
     Status,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn selects_socket_before_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let personal = dir.path().join("personal");
+        let system = dir.path().join("system");
+        let _system = UnixListener::bind(&system).unwrap();
+
+        let peer = |s: UnixStream| s.peer_addr().unwrap().as_pathname().unwrap().to_owned();
+        assert_eq!(
+            peer(connect(None, &personal, &system).await.unwrap()),
+            system
+        );
+
+        let (path, error) = connect(Some(&personal), &personal, &system)
+            .await
+            .unwrap_err();
+        assert_eq!(path, personal);
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+
+        let listener = UnixListener::bind(&personal).unwrap();
+        assert_eq!(
+            peer(connect(None, &personal, &system).await.unwrap()),
+            personal
+        );
+        assert_eq!(
+            peer(connect(Some(&system), &personal, &system).await.unwrap()),
+            system
+        );
+
+        fs::set_permissions(&personal, fs::Permissions::from_mode(0)).unwrap();
+        // Privileged test processes can still connect to a mode-000 socket.
+        if let Err(e) = UnixStream::connect(&personal).await {
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            let (path, error) = connect(None, &personal, &system).await.unwrap_err();
+            assert_eq!(path, personal);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        fs::set_permissions(&personal, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(listener);
+        let (path, error) = connect(None, &personal, &system).await.unwrap_err();
+        assert_eq!(path, personal);
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    }
 }

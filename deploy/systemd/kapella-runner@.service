@@ -1,0 +1,19 @@
+[Unit]
+Description=Kapella Bash executor
+
+[Service]
+User=kapella-job
+Group=kapella-job
+StandardInput=socket
+StandardOutput=journal
+ExecStart=/usr/local/bin/musikant runner
+StateDirectory=kapella-job
+StateDirectoryMode=0700
+CacheDirectory=kapella-job
+CacheDirectoryMode=0700
+Environment=HOME=/var/lib/kapella-job XDG_DATA_HOME=/var/lib/kapella-job XDG_CACHE_HOME=/var/cache/kapella-job
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

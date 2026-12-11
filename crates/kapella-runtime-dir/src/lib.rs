@@ -19,7 +19,9 @@ pub fn data_dir() -> &'static Path {
 static RUNTIME_DIR: LazyLock<PathBuf> =
     LazyLock::new(|| make_runtime_dir(env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)));
 
-const RUNTIME_DIR_DEFAULT: &str = "/run/user/1000";
+fn default_runtime_parent() -> PathBuf {
+    Path::new("/run/user").join(rustix::process::geteuid().as_raw().to_string())
+}
 
 static DATA_DIR: LazyLock<PathBuf> =
     LazyLock::new(|| make_data_dir(env::var_os("XDG_DATA_HOME").map(PathBuf::from)));
@@ -28,7 +30,7 @@ static STAGING_DIR: LazyLock<PathBuf> =
     LazyLock::new(|| make_staging_dir(env::var_os("XDG_DATA_HOME").map(PathBuf::from)));
 
 fn make_runtime_dir(xdg_runtime_dir: Option<PathBuf>) -> PathBuf {
-    let mut dir = xdg_runtime_dir.unwrap_or_else(|| PathBuf::from(RUNTIME_DIR_DEFAULT));
+    let mut dir = xdg_runtime_dir.unwrap_or_else(default_runtime_parent);
     dir.push("kapella");
     dir
 }
@@ -63,12 +65,15 @@ mod tests {
     #[test]
     fn no_runtime_dir() {
         let dir = make_runtime_dir(None);
-        assert_eq!(dir.as_path(), Path::new("/run/user/1000/kapella"));
+        assert_eq!(dir.as_path(), default_runtime_parent().join("kapella"));
     }
 
     #[test]
-    fn staging_is_under_runtime() {
-        assert_eq!(staging_dir(), runtime_dir().join("staging"));
+    fn staging_uses_configured_parent() {
+        assert_eq!(
+            make_staging_dir(Some("/var/lib/test".into())),
+            Path::new("/var/lib/test/kapella/staging")
+        );
     }
 
     #[test]

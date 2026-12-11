@@ -244,12 +244,6 @@ async fn start_job(
     let items = dataset.into_items();
     let item_count = items.len();
 
-    until_cancel(
-        cancel.child_token(),
-        tokio::fs::create_dir_all(&loaded.results_root),
-    )
-    .await?;
-
     let job_id = until_cancel(
         cancel.child_token(),
         store.create_job(&NewJob {

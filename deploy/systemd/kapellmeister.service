@@ -1,0 +1,23 @@
+[Unit]
+Description=Kapella orchestrator
+After=network.target
+
+[Service]
+User=kapellmeister
+Group=kapella-operators
+UMask=0027
+RuntimeDirectory=kapella
+RuntimeDirectoryMode=0750
+StateDirectory=kapellmeister
+StateDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run XDG_DATA_HOME=/var/lib/kapellmeister KAPELLA_JOB_ROOT=/srv/kapella/jobs
+Environment=KAPELLA_DATASET_ROOT=/mnt/GraphicsData
+LoadCredential=tls.key:/etc/kapella/tls.key
+ExecStart=/usr/local/bin/kapellmeister --tls-ca /etc/kapella/ca.pem --tls-cert /etc/kapella/tls.pem --tls-key %d/tls.key
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/kapella/jobs
+
+[Install]
+WantedBy=multi-user.target

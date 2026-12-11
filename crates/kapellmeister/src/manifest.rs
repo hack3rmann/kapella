@@ -1,3 +1,4 @@
+use crate::job_files::{invalid, job_dir as confined_dir, open_file, relative};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -6,6 +7,7 @@ use std::{
 };
 use thiserror::Error;
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
@@ -88,12 +90,13 @@ impl LoadedManifest {
             });
         }
 
-        let toml_dir = fs::canonicalize(job_dir)
-            .await
-            .map_err(|source| ManifestError::Resolve {
-                path: job_dir.to_path_buf(),
-                source,
-            })?;
+        let toml_dir =
+            fs::canonicalize(job_dir)
+                .await
+                .map_err(|source| ManifestError::Resolve {
+                    path: job_dir.to_path_buf(),
+                    source,
+                })?;
         let toml_path = toml_dir.join("Kapella.toml");
         if !fs::try_exists(&toml_path).await.unwrap_or(false) {
             return Err(ManifestError::MissingManifest {
@@ -101,9 +104,19 @@ impl LoadedManifest {
             });
         }
 
-        let raw = fs::read_to_string(&toml_path).await?;
+        let dir = confined_dir(&toml_dir)?;
+        let mut raw = String::new();
+        fs::File::from_std(open_file(&dir, Path::new("Kapella.toml"))?)
+            .read_to_string(&mut raw)
+            .await?;
         let manifest: KapellaManifest = toml::from_str(&raw)?;
 
+        if !relative(Path::new(&manifest.env.id))
+            || Path::new(&manifest.env.id).components().count() != 1
+            || manifest.job.outputs.iter().any(|p| !relative(Path::new(p)))
+        {
+            return Err(invalid("invalid environment id or output path").into());
+        }
         let setup_path = resolve_job_path(&toml_dir, &manifest.env.setup);
         let setup_name = setup_path
             .file_name()
@@ -116,12 +129,19 @@ impl LoadedManifest {
             })?
             .to_string_lossy()
             .into_owned();
-        let setup_script = fs::read_to_string(&setup_path)
-            .await
-            .map_err(|source| ManifestError::ReadSetup {
-                path: setup_path,
-                source,
-            })?;
+        let mut setup_script = String::new();
+        fs::File::from_std(open_file(
+            &dir,
+            setup_path
+                .strip_prefix(&toml_dir)
+                .map_err(|_| invalid("setup outside job"))?,
+        )?)
+        .read_to_string(&mut setup_script)
+        .await
+        .map_err(|source| ManifestError::ReadSetup {
+            path: setup_path,
+            source,
+        })?;
 
         let env_fingerprint =
             compute_env_fingerprint(&toml_dir, &setup_script, &manifest.env.watch).await?;
@@ -162,15 +182,27 @@ async fn compute_env_fingerprint(
 
     for entry in watched {
         let path = resolve_job_path(toml_dir, entry);
-        let bytes = fs::read(&path)
-            .await
-            .map_err(|source| ManifestError::ReadWatch {
-                path: path.clone(),
-                source,
-            })?;
+        let dir = confined_dir(toml_dir)?;
+        let file = open_file(
+            &dir,
+            path.strip_prefix(toml_dir)
+                .map_err(|_| invalid("watch outside job"))?,
+        )
+        .map_err(|source| ManifestError::ReadWatch {
+            path: path.clone(),
+            source,
+        })?;
         hasher.update(entry.as_bytes());
         hasher.update([0u8]);
-        hasher.update(&bytes);
+        let mut file = fs::File::from_std(file);
+        let mut buf = [0; 65536];
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
     }
 
     Ok(format!("{:x}", hasher.finalize()))

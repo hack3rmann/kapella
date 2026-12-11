@@ -56,3 +56,9 @@ outputs = ["count.txt"]
 For this example, `setup.bash` can contain just `:` (a Bash no-op). If your command needs extra tools, install them in that script. It runs in the worker's environment directory, which the job command can access through `$KAPELLA_ENV`. Each worker reuses the environment across items and rebuilds it when the setup script changes.
 
 Place a file such as `data/sample.txt` in the job directory and submit the directory with `kapella start /absolute/path/to/job`. Each matching file gets its own working directory on the worker. `$KAPELLA_ITEM` points to the local input, and `outputs` lists the files to return. For `data/sample.txt`, the coordinator saves the count to `results/data/sample.txt/count.txt` inside the job directory.
+
+[Установка с mTLS и выделенными пользователями](deploy/README.md)
+
+Dataset patterns can also be absolute paths on the coordinator, both in `Kapella.toml` and with `kapella add`. For an input outside the job directory, results go under `results/absolute/`, followed by the full input path without its leading slash. The system service allows external inputs under `KAPELLA_DATASET_ROOT`.
+
+[Пример задания inverse_CAD для STL и OBJ](docs/examples/inverse-cad/README.md)

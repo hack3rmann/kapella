@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/kapella-tls",
     "crates/kapella-env",
     "crates/kapella",
     "crates/kapella-job-info",

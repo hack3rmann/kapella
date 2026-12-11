@@ -30,3 +30,7 @@ flate2 = "1.1.5"
 thiserror = "2.0.17"
 flume = "0.12.0"
 sha2 = "0.10.9"
+kapella-tls = { path = "../kapella-tls" }
+cap-std = "3"
+cap-fs-ext = "3"
+cap-tempfile = "3"

@@ -1,9 +1,10 @@
 use cbor2::async_io::tokio::{read_value, write_value};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use display_error_chain::ErrorChainExt as _;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use kapella_job_info::{KapellaJob, KapellaJobResult, cap_log, stream_file_to, stream_to_file};
-use kapella_runtime_dir::{runtime_dir, staging_dir};
+use kapella_runtime_dir::staging_dir;
+use std::os::fd::AsFd;
 use std::{
     fs::File,
     io::{self, ErrorKind},
@@ -15,12 +16,11 @@ use tar::{Archive, Builder};
 use thiserror::Error;
 use tokio::{
     fs, join,
-    net::TcpStream,
+    net::{TcpStream, UnixStream},
     process::Command,
     select,
     signal::unix::SignalKind,
     task::{JoinError, JoinHandle},
-    try_join,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -43,12 +43,23 @@ enum WorkerError {
 
 #[derive(Parser, Debug)]
 #[command(version, about = "Kapella worker")]
+#[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
 struct Args {
-    #[arg(long, default_value = "127.0.0.1:4700")]
+    #[command(flatten)]
+    tls: Option<kapella_tls::Credentials>,
+    #[command(subcommand)]
+    role: Option<Role>,
+    #[arg(long, default_value = "/run/kapella-runner.sock")]
+    runner_socket: PathBuf,
+    #[arg(long, default_value_t = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 4700)))]
     master: SocketAddr,
-
-    #[arg(long, default_value_os_t = default_env_root())]
-    env_root: PathBuf,
+}
+#[derive(Subcommand, Debug)]
+enum Role {
+    Runner {
+        #[arg(long, default_value_os_t = default_env_root())]
+        env_root: PathBuf,
+    },
 }
 
 fn default_env_root() -> PathBuf {
@@ -75,36 +86,55 @@ async fn main() {
 
     let args = Args::parse();
     let cancel = CancellationToken::new();
-    let main = tokio::spawn(listen(cancel.clone(), args));
-
-    if let Err(error) = wait_main(cancel, main).await {
-        error!(error = %error.chain(), "main job panicked");
+    let task = tokio::spawn({
+        let cancel = cancel.child_token();
+        async move {
+            if let Some(Role::Runner { env_root }) = args.role {
+                let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
+                let socket = std::os::unix::net::UnixStream::from(fd);
+                socket.set_nonblocking(true)?;
+                run_session(cancel, UnixStream::from_std(socket)?, env_root).await;
+                return Ok(());
+            }
+            let tls = args
+                .tls
+                .ok_or_else(|| io::Error::other("missing mTLS credentials"))?
+                .client()
+                .await?;
+            let tcp = TcpStream::connect(args.master).await?;
+            let mut socket = tokio::time::timeout(
+                kapella_tls::HANDSHAKE_TIMEOUT,
+                tls.connect(
+                    kapella_tls::ServerName::IpAddress(args.master.ip().into()),
+                    tcp,
+                ),
+            )
+            .await
+            .map_err(io::Error::other)??;
+            kapella_tls::verify_role(
+                socket.get_ref().1.peer_certificates(),
+                kapella_tls::Peer::Master,
+            )?;
+            let mut runner = UnixStream::connect(args.runner_socket).await?;
+            info!(master = %args.master, "authenticated master");
+            select! {
+                _ = cancel.cancelled() => (),
+                result = tokio::io::copy_bidirectional(&mut socket, &mut runner) => { result?; }
+            }
+            Ok::<_, io::Error>(())
+        }
+    });
+    let outcome = wait_main(cancel, task)
+        .await
+        .map_err(io::Error::other)
+        .and_then(|r| r);
+    if let Err(error) = outcome {
+        error!(error = %error.chain(), "musikant failed");
+        std::process::exit(1);
     }
 }
 
-async fn listen(cancel: CancellationToken, args: Args) {
-    if let Err(error) = try_join!(
-        fs::create_dir_all(runtime_dir()),
-        fs::create_dir_all(&args.env_root),
-    ) {
-        panic!("failed to create directory: {}", error.chain());
-    }
-
-    let mut socket = select! {
-        _ = cancel.cancelled() => return,
-        result = TcpStream::connect(args.master) => {
-            result.unwrap_or_else(|error| {
-                panic!(
-                    "failed to connect to master {}: {}",
-                    args.master,
-                    error.chain()
-                );
-            })
-        }
-    };
-
-    info!(master = %args.master, "connected");
-
+async fn run_session(cancel: CancellationToken, mut socket: UnixStream, env_root: PathBuf) {
     loop {
         let job = select! {
             _ = cancel.cancelled() => break,
@@ -133,14 +163,7 @@ async fn listen(cancel: CancellationToken, args: Args) {
             break;
         }
 
-        let result = match run_job(
-            &job,
-            &args.env_root,
-            &input_archive,
-            &output_archive,
-            &workdir,
-        )
-        .await
+        let result = match run_job(&job, &env_root, &input_archive, &output_archive, &workdir).await
         {
             Ok(result) => result,
             Err(error) => {
@@ -187,6 +210,11 @@ async fn run_job(
     output_archive: &Path,
     workdir: &Path,
 ) -> Result<KapellaJobResult, WorkerError> {
+    for name in [job.env.id.as_str(), &job.env.setup.name, &job.item_name] {
+        if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
+            return Err(io::Error::other("invalid job component").into());
+        }
+    }
     fs::create_dir_all(workdir).await?;
 
     let env_dir = env_root.join(job.env.id.as_str());
@@ -195,7 +223,8 @@ async fn run_job(
     let unpacked = {
         let archive = input_archive.to_path_buf();
         let dest = workdir.to_path_buf();
-        tokio::task::spawn_blocking(move || unpack_tar_gz(&archive, &dest)).await??
+        let name = job.item_name.clone();
+        tokio::task::spawn_blocking(move || unpack_tar_gz(&archive, &dest, &name)).await??
     };
 
     let item_path = unpacked
@@ -210,6 +239,7 @@ async fn run_job(
         .env("KAPELLA_ITEM", &item_path)
         .env("KAPELLA_WORKDIR", workdir)
         .env("KAPELLA_ENV", &env_dir)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -218,10 +248,7 @@ async fn run_job(
     }
 
     let path = std::env::var("PATH").unwrap_or_default();
-    command.env(
-        "PATH",
-        format!("{}:{path}", env_dir.join("bin").display()),
-    );
+    command.env("PATH", format!("{}:{path}", env_dir.join("bin").display()));
 
     let output = command.output().await?;
     let exit_code = output.status.code().unwrap_or_default();
@@ -301,6 +328,7 @@ async fn ensure_env(env_dir: &Path, job: &KapellaJob) -> Result<(), WorkerError>
         .arg(&setup_path)
         .current_dir(env_dir)
         .envs(&job.env.variables)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -317,7 +345,7 @@ async fn ensure_env(env_dir: &Path, job: &KapellaJob) -> Result<(), WorkerError>
     Ok(())
 }
 
-fn unpack_tar_gz(archive_path: &Path, dest: &Path) -> io::Result<Vec<PathBuf>> {
+fn unpack_tar_gz(archive_path: &Path, dest: &Path, name: &str) -> io::Result<Vec<PathBuf>> {
     std::fs::create_dir_all(dest)?;
     let file = File::open(archive_path)?;
     let decoder = GzDecoder::new(file);
@@ -326,6 +354,10 @@ fn unpack_tar_gz(archive_path: &Path, dest: &Path) -> io::Result<Vec<PathBuf>> {
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
+        if !written.is_empty() || path != Path::new(name) || !entry.header().entry_type().is_file()
+        {
+            return Err(io::Error::other("unexpected input archive entry"));
+        }
         let out = dest.join(&path);
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;

@@ -2,6 +2,7 @@ pub mod archive;
 pub mod config;
 pub mod dataset;
 pub mod ipc;
+mod job_files;
 pub mod manifest;
 pub mod music;
 pub mod store;
@@ -32,6 +33,8 @@ use waywe_daemonize::Daemonize;
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
+    #[command(flatten)]
+    tls: kapella_tls::Credentials,
     #[arg(long, default_value_os_t = get_default_config_path())]
     pub config: PathBuf,
 
@@ -53,6 +56,11 @@ fn main() {
 async fn start() {
     let args = Args::parse();
 
+    let tls = args
+        .tls
+        .server()
+        .await
+        .unwrap_or_else(|e| panic!("TLS configuration: {}", e.chain()));
     let mut store = Store::open(&args.store).await.unwrap_or_else(|error| {
         panic!(
             "failed to open store {}: {}",
@@ -89,7 +97,14 @@ async fn start() {
         register_rx,
         cancel.child_token(),
     ));
-    let main = tokio::spawn(listen(cancel.clone(), cmd_tx, demux, work_rx, result_tx));
+    let main = tokio::spawn(listen(
+        tls,
+        cancel.clone(),
+        cmd_tx,
+        demux,
+        work_rx,
+        result_tx,
+    ));
 
     if let Err(error) = wait_main(cancel, main).await {
         error!(error = %error.chain(), "main task failed");
@@ -100,6 +115,7 @@ async fn start() {
 }
 
 async fn listen(
+    tls: kapella_tls::TlsAcceptor,
     cancel: CancellationToken,
     cmd_tx: flume::Sender<StoreCmd>,
     demux: DemuxClient,
@@ -107,7 +123,7 @@ async fn listen(
     result_tx: flume::Sender<ItemResult>,
 ) -> io::Result<()> {
     try_join!(
-        music::listen(cancel.child_token(), work_rx, result_tx),
+        music::listen(tls, cancel.child_token(), work_rx, result_tx),
         ipc::listen(cancel.child_token(), cmd_tx, demux),
     )
     .map(|_| ())

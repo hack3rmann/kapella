@@ -8,3 +8,4 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+rustix = { version = "1", features = ["process"] }

@@ -35,6 +35,8 @@ pub async fn listen(
         }
     };
 
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o660)).await?;
     info!(path = %sock_path.display(), "listening on ipc socket");
 
     let _remove_sock = DropGuard::new(sock_path, |sock_path| {
@@ -114,8 +116,7 @@ async fn handle_ipc(
                         ..
                     }) => IpcResponse::Ok { message },
                     Ok(StoreReply::StartJob {
-                        result: Err(error),
-                        ..
+                        result: Err(error), ..
                     }) => IpcResponse::Err {
                         message: error.chain().to_string(),
                     },
@@ -131,11 +132,7 @@ async fn handle_ipc(
                 let corr = demux.next_corr();
                 let reply_rx = demux.register(corr).await;
                 cmd_tx
-                    .send_async(StoreCmd::AddPatterns {
-                        corr,
-                        id,
-                        patterns,
-                    })
+                    .send_async(StoreCmd::AddPatterns { corr, id, patterns })
                     .await
                     .map_err(|error| {
                         cbor2::de::Error::Io(io::Error::other(error.chain().to_string()))
@@ -146,8 +143,7 @@ async fn handle_ipc(
                         ..
                     }) => IpcResponse::Ok { message },
                     Ok(StoreReply::AddPatterns {
-                        result: Err(error),
-                        ..
+                        result: Err(error), ..
                     }) => IpcResponse::Err {
                         message: error.chain().to_string(),
                     },
@@ -170,8 +166,7 @@ async fn handle_ipc(
                     })?;
                 match reply_rx.recv_async().await {
                     Ok(StoreReply::Status {
-                        result: Ok(status),
-                        ..
+                        result: Ok(status), ..
                     }) => IpcResponse::Status {
                         pending: status.pending,
                         leased: status.leased,
@@ -180,8 +175,7 @@ async fn handle_ipc(
                         active_job: status.active_job,
                     },
                     Ok(StoreReply::Status {
-                        result: Err(error),
-                        ..
+                        result: Err(error), ..
                     }) => IpcResponse::Err {
                         message: error.chain().to_string(),
                     },
