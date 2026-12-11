@@ -3,15 +3,17 @@ id = "inverse-cad-v7-3"
 [env]
 id = "inverse-cad-v7-3"
 setup = "setup.bash"
+rerun_if = "true"
+variables = { GML_REPO_URL = "<SSH clone URL>" }
 
 [job]
 dataset = ["/mnt/GraphicsData/models/Crankcase.obj"]
 command = '''
 set -euo pipefail
-out="$KAPELLA_WORKDIR/out"
-mkdir -p "$out"
-cd /opt/gml_private/side_projects/inverse_CAD
-if ! ./icad_opt run "$KAPELLA_ITEM" "$KAPELLA_ENV/config.blk" -o "$out" --metrics full >"$out/log.txt" 2>&1; then
+out="$KAPELLA_WORKDIR"
+cd "$KAPELLA_ENV/gml_private/side_projects/inverse_CAD"
+install -m 0600 config/v7_3.blk "$out/v7_3.blk"
+if ! ./icad_opt run "$KAPELLA_ITEM" "$out/v7_3.blk" -o "$out" --metrics full >"$out/log.txt" 2>&1; then
     tail -c 8192 "$out/log.txt" >&2
     exit 1
 fi
@@ -21,4 +23,4 @@ if ! grep -Fxq 'status,ok' "$out/metrics.csv"; then
     exit 1
 fi
 '''
-outputs = ["out/res.csg", "out/metrics.csv", "out/generations.csv", "out/postprocess.csv", "out/log.txt"]
+outputs = ["res.csg", "metrics.csv", "generations.csv", "postprocess.csv", "log.txt"]

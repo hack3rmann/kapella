@@ -11,10 +11,10 @@ cd /srv/kapella/jobs/inverse-cad
 grep '^dataset' Kapella.toml
 ```
 
-На мастере задан шаблон для всех файлов с расширением `.obj` в каталоге `models` и его подкаталогах:
+Для обработки набора InverseCSG укажите шаблон:
 
 ```toml
-dataset = ["/mnt/GraphicsData/models/**/*.obj"]
+dataset = ["/mnt/GraphicsData/datasets/InverseCSG_mesh/*.off"]
 ```
 
 Для пробного расчёта одной модели замените эту строку в разделе `[job]`:
@@ -23,7 +23,7 @@ dataset = ["/mnt/GraphicsData/models/**/*.obj"]
 dataset = ["/mnt/GraphicsData/models/Crankcase.obj"]
 ```
 
-Для набора из OBJ и STL можно указать несколько абсолютных шаблонов. Служба мастера разрешает внешние входные файлы под `KAPELLA_DATASET_ROOT=/mnt/GraphicsData`.
+Для набора из OFF, OBJ и STL можно указать несколько абсолютных шаблонов. Служба мастера разрешает внешние входные файлы под `KAPELLA_DATASET_ROOT=/mnt/GraphicsData`.
 
 Запустите задание на машине с `kapellmeister` и проверьте состояние очереди:
 
@@ -34,14 +34,18 @@ kapella status
 
 ## Результаты
 
-Мастер сохраняет результаты каждой модели под `results/absolute/`, повторяя полный путь к исходному файлу. Например, после успешного расчёта `Crankcase.obj` проверьте:
+Мастер сохраняет результаты относительно каталога перед первым шаблоном в пути. Для одиночной модели каталогом отсчёта служит её родительский каталог. Например, для `/mnt/GraphicsData/models/Crankcase.obj` проверьте:
 
 ```bash
-ls /srv/kapella/jobs/inverse-cad/results/absolute/mnt/GraphicsData/models/Crankcase.obj/out/
+ls /srv/kapella/jobs/inverse-cad/results/Crankcase/
 ```
 
 В каталоге будут `res.csg`, `metrics.csv`, `generations.csv`, `postprocess.csv` и `log.txt`. Команда проверяет код выхода оптимизатора и строку `status,ok` в `metrics.csv`. При ошибке диагностика попадает в stderr задачи. Общую таблицу по образцу `bench` можно собрать из файлов `metrics.csv`, развернув пары «имя, значение» в одну строку на модель.
 
-## Параметры оптимизатора
+## Обновление оптимизатора
 
-Пример использует CPU-сборку `icad_opt` ревизии `9a33457b`, параметры из архивного `inverseCSG_7_3/config.blk` и флаг `--metrics full`. Чтобы изменить параметры, отредактируйте содержимое `config.blk` в `setup.bash`. При следующем запуске Kapella учтёт изменение скрипта и обновит окружение на воркерах.
+Перед первой моделью каждого запуска воркер обновляет ветку `main` и подмодули `gml_private`, затем собирает цель `icad_opt` в Release с выключенным Vulkan. Рабочая копия и каталог `build_release` хранятся в `$KAPELLA_ENV`. Сборка инкрементальная, по умолчанию в два потока. Для изменения числа потоков задайте `CMAKE_BUILD_PARALLEL_LEVEL` в `[env].variables`.
+
+Пользователю службы `kapella-job` нужен доступ на чтение к `GML_REPO_URL` и подмодулям. Перед запуском подставьте в `GML_REPO_URL` SSH URL своего репозитория. Для него настройте проверку ключа хоста и read-only доступ для пользователя службы. В `GML_REPO_URL` можно также указать доступное воркеру Git-зеркало с веткой `main`.
+
+Каждая модель получает собственную доступную для записи копию `config/v7_3.blk` из обновлённого репозитория и запускается с `--metrics full`.
