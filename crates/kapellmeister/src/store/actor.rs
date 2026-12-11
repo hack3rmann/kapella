@@ -54,6 +54,10 @@ where
 
 #[derive(Debug)]
 pub enum StoreCmd {
+    RebuildEnv {
+        corr: u64,
+        id: String,
+    },
     StartJob {
         corr: u64,
         job_dir: PathBuf,
@@ -70,11 +74,7 @@ pub enum StoreCmd {
 
 #[derive(Debug)]
 pub enum StoreReply {
-    StartJob {
-        corr: u64,
-        result: Result<String, JobError>,
-    },
-    AddPatterns {
+    Message {
         corr: u64,
         result: Result<String, JobError>,
     },
@@ -87,9 +87,7 @@ pub enum StoreReply {
 impl StoreReply {
     pub fn corr(&self) -> u64 {
         match self {
-            Self::StartJob { corr, .. }
-            | Self::AddPatterns { corr, .. }
-            | Self::Status { corr, .. } => *corr,
+            Self::Message { corr, .. } | Self::Status { corr, .. } => *corr,
         }
     }
 }
@@ -184,13 +182,25 @@ async fn handle_cmd(
         StoreCmd::StartJob { corr, job_dir } => {
             let result = start_job(store, job_dir, cancel.child_token()).await;
             _ = reply_tx
-                .send_async(StoreReply::StartJob { corr, result })
+                .send_async(StoreReply::Message { corr, result })
                 .await;
         }
         StoreCmd::AddPatterns { corr, id, patterns } => {
             let result = add_patterns(store, id, patterns, cancel.child_token()).await;
             _ = reply_tx
-                .send_async(StoreReply::AddPatterns { corr, result })
+                .send_async(StoreReply::Message { corr, result })
+                .await;
+        }
+        StoreCmd::RebuildEnv { corr, id } => {
+            let result = store
+                .request_env_rebuild(&id)
+                .await
+                .map(|()| {
+                    format!("scheduled rebuild of environment '{id}' for the next job using it")
+                })
+                .map_err(JobError::from);
+            _ = reply_tx
+                .send_async(StoreReply::Message { corr, result })
                 .await;
         }
         StoreCmd::Status { corr } => {
@@ -255,6 +265,7 @@ async fn start_job(
                 env_setup_name: loaded.setup_name.clone(),
                 env_setup: loaded.setup_script.clone(),
                 env_fingerprint: loaded.env_fingerprint.clone(),
+                rerun_if: loaded.manifest.env.rerun_if.clone(),
                 env_vars: loaded.manifest.env.variables.clone(),
                 outputs: loaded.manifest.job.outputs.clone(),
                 toml_dir: loaded.toml_dir.clone(),

@@ -1,0 +1,15 @@
+id = "git-cmake-demo"
+
+[env]
+id = "mesh-tool"
+setup = "setup.bash"
+variables = { REPO_URL = "/tmp/kapella-demo-upstream" }
+rerun_if = '''
+git -C src fetch origin main || exit 0
+test "$(git -C src rev-parse HEAD)" != "$(git -C src rev-parse FETCH_HEAD)"
+'''
+
+[job]
+command = '"$KAPELLA_ENV/build/model-tool" < "$KAPELLA_ITEM" > report.txt'
+dataset = ["data/*.txt"]
+outputs = ["report.txt"]

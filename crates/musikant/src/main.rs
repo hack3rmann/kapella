@@ -1,3 +1,5 @@
+mod environment;
+
 use cbor2::async_io::tokio::{read_value, write_value};
 use clap::{Parser, Subcommand};
 use display_error_chain::ErrorChainExt as _;
@@ -35,6 +37,8 @@ enum WorkerError {
     CborDecode(#[from] cbor2::de::Error),
     #[error(transparent)]
     Join(#[from] JoinError),
+    #[error("invalid environment marker")]
+    EnvMarker(#[from] serde_json::Error),
     #[error("empty input archive")]
     EmptyArchive,
     #[error("env setup failed: {stderr}")]
@@ -93,7 +97,12 @@ async fn main() {
                 let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
                 let socket = std::os::unix::net::UnixStream::from(fd);
                 socket.set_nonblocking(true)?;
-                run_session(cancel, UnixStream::from_std(socket)?, env_root).await;
+                run_session(
+                    cancel,
+                    UnixStream::from_std(socket)?,
+                    std::path::absolute(env_root)?,
+                )
+                .await;
                 return Ok(());
             }
             let tls = args
@@ -218,7 +227,7 @@ async fn run_job(
     fs::create_dir_all(workdir).await?;
 
     let env_dir = env_root.join(job.env.id.as_str());
-    ensure_env(&env_dir, job).await?;
+    let _env_lock = environment::prepare(&env_dir, &job.env).await?;
 
     let unpacked = {
         let archive = input_archive.to_path_buf();
@@ -302,47 +311,6 @@ async fn run_job(
             })
         }
     }
-}
-
-async fn ensure_env(env_dir: &Path, job: &KapellaJob) -> Result<(), WorkerError> {
-    let marker = env_dir.join(".kapella-env-ready");
-    let fingerprint = job.env.fingerprint.as_str();
-
-    if marker.exists() {
-        let current = fs::read_to_string(&marker).await.unwrap_or_default();
-        if current.trim() == fingerprint {
-            return Ok(());
-        }
-        info!(
-            env = %job.env.id.as_str(),
-            "environment fingerprint mismatch, rebuilding"
-        );
-        fs::remove_dir_all(env_dir).await?;
-    }
-
-    fs::create_dir_all(env_dir).await?;
-    let setup_path = env_dir.join(&job.env.setup.name);
-    fs::write(&setup_path, job.env.setup.bash.as_bytes()).await?;
-
-    let output = Command::new("bash")
-        .arg(&setup_path)
-        .current_dir(env_dir)
-        .envs(&job.env.variables)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await?;
-
-    if !output.status.success() {
-        return Err(WorkerError::EnvSetup {
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
-    }
-
-    fs::write(&marker, fingerprint.as_bytes()).await?;
-    info!(env = %job.env.id.as_str(), fingerprint, "environment ready");
-    Ok(())
 }
 
 fn unpack_tar_gz(archive_path: &Path, dest: &Path, name: &str) -> io::Result<Vec<PathBuf>> {

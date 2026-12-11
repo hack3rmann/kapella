@@ -25,7 +25,7 @@ impl AsRef<str> for KapellaEnvId {
 pub struct KapellaEnvSetup {
     /// Script file name on the worker (from Kapella.toml `setup = "..."`).
     pub name: String,
-    /// Script body executed once per worker for this env id.
+    /// Script body used to prepare the environment on a worker.
     pub bash: String,
 }
 
@@ -36,4 +36,10 @@ pub struct KapellaEnv {
     pub setup: KapellaEnvSetup,
     /// SHA-256 hex of setup body (+ watched files). Worker rebuilds env on mismatch.
     pub fingerprint: String,
+    #[serde(default)]
+    pub rerun_if: Option<String>,
+    #[serde(default)]
+    pub run_token: Option<String>,
+    #[serde(default)]
+    pub generation: i64,
 }

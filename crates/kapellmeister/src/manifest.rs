@@ -50,6 +50,7 @@ pub struct KapellaManifest {
 pub struct EnvSection {
     pub id: String,
     pub setup: String,
+    pub rerun_if: Option<String>,
     #[serde(default)]
     pub watch: Vec<String>,
     #[serde(default)]

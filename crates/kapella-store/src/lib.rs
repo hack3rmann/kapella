@@ -26,6 +26,8 @@ pub enum StoreError {
         second: String,
         key: String,
     },
+    #[error("unknown [env].id: {0}")]
+    UnknownEnv(String),
     #[error("missing job {job_id} for item {item_id}")]
     MissingJob { job_id: i64, item_id: i64 },
     #[error("unknown job status: {0}")]
@@ -104,6 +106,7 @@ pub struct NewJob {
     pub env_setup_name: String,
     pub env_setup: String,
     pub env_fingerprint: String,
+    pub rerun_if: Option<String>,
     pub env_vars: HashMap<String, String>,
     pub outputs: Vec<String>,
     pub toml_dir: PathBuf,
@@ -112,6 +115,8 @@ pub struct NewJob {
 
 #[derive(Clone, Debug)]
 pub struct JobRecord {
+    pub env_generation: i64,
+    pub run_token: Option<String>,
     pub id: i64,
     pub logical_id: String,
     pub command: String,
@@ -119,6 +124,7 @@ pub struct JobRecord {
     pub env_setup_name: String,
     pub env_setup: String,
     pub env_fingerprint: String,
+    pub rerun_if: Option<String>,
     pub env_vars: HashMap<String, String>,
     pub outputs: Vec<String>,
     pub toml_dir: PathBuf,
@@ -229,6 +235,15 @@ impl Store {
         sqlx::query("CREATE INDEX IF NOT EXISTS items_status_idx ON items(status);")
             .execute(&mut self.conn)
             .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS env_generations (env_id TEXT PRIMARY KEY, generation INTEGER NOT NULL)").execute(&mut self.conn).await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS job_env_policy (
+            job_id INTEGER PRIMARY KEY REFERENCES jobs(id), generation INTEGER NOT NULL,
+            rerun_if TEXT, run_token TEXT NOT NULL
+        )",
+        )
+        .execute(&mut self.conn)
+        .await?;
         let has_layout: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='result_layout')",
         )
@@ -253,6 +268,22 @@ impl Store {
                 .execute(&mut self.conn)
                 .await?;
         Ok(result.rows_affected())
+    }
+
+    pub async fn request_env_rebuild(&mut self, env_id: &str) -> Result<()> {
+        let changed = sqlx::query(
+            "INSERT INTO env_generations(env_id, generation)
+             SELECT ?, 1 WHERE EXISTS (SELECT 1 FROM jobs WHERE env_id=?)
+             ON CONFLICT(env_id) DO UPDATE SET generation=generation+1",
+        )
+        .bind(env_id)
+        .bind(env_id)
+        .execute(&mut self.conn)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Err(StoreError::UnknownEnv(env_id.to_owned()));
+        }
+        Ok(())
     }
 
     pub async fn create_job(
@@ -285,6 +316,9 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         let id = result.last_insert_rowid();
+        sqlx::query("INSERT INTO job_env_policy(job_id,generation,rerun_if,run_token)
+            VALUES (?, COALESCE((SELECT generation FROM env_generations WHERE env_id=?),0), ?, lower(hex(randomblob(16))))")
+            .bind(id).bind(&job.env_id).bind(&job.rerun_if).execute(&mut *tx).await?;
         Self::write_items(&mut tx, id, items, true).await?;
         tx.commit().await?;
         Ok(id)
@@ -292,8 +326,8 @@ impl Store {
 
     pub async fn active_job(&mut self) -> Result<Option<JobRecord>> {
         self.query_job(
-            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout
-             FROM jobs WHERE status = ?1 ORDER BY id DESC LIMIT 1",
+            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout, policy.rerun_if, policy.run_token, COALESCE(policy.generation,0) AS generation
+             FROM jobs LEFT JOIN job_env_policy policy ON policy.job_id=jobs.id WHERE status = ?1 ORDER BY id DESC LIMIT 1",
             &[JobStatus::Active.as_str()],
         )
         .await
@@ -304,8 +338,8 @@ impl Store {
         logical_id: &str,
     ) -> Result<Option<JobRecord>> {
         let row = sqlx::query(
-            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout
-             FROM jobs WHERE status = ?1 AND logical_id = ?2 ORDER BY id DESC LIMIT 1",
+            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout, policy.rerun_if, policy.run_token, COALESCE(policy.generation,0) AS generation
+             FROM jobs LEFT JOIN job_env_policy policy ON policy.job_id=jobs.id WHERE status = ?1 AND logical_id = ?2 ORDER BY id DESC LIMIT 1",
         )
         .bind(JobStatus::Active.as_str())
         .bind(logical_id)
@@ -326,8 +360,8 @@ impl Store {
 
     pub async fn job(&mut self, job_id: i64) -> Result<Option<JobRecord>> {
         let row = sqlx::query(
-            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout
-             FROM jobs WHERE id = ?1",
+            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout, policy.rerun_if, policy.run_token, COALESCE(policy.generation,0) AS generation
+             FROM jobs LEFT JOIN job_env_policy policy ON policy.job_id=jobs.id WHERE id = ?1",
         )
         .bind(job_id)
         .fetch_optional(&mut self.conn)
@@ -541,6 +575,9 @@ fn job_from_row(row: &SqliteRow) -> Result<JobRecord> {
         id: row.try_get("id")?,
         logical_id: row.try_get("logical_id")?,
         command: row.try_get("command")?,
+        env_generation: row.try_get("generation")?,
+        rerun_if: row.try_get("rerun_if")?,
+        run_token: row.try_get("run_token")?,
         env_id: row.try_get("env_id")?,
         env_setup_name: row.try_get("env_setup_name")?,
         env_setup: row.try_get("env_setup")?,
@@ -579,6 +616,7 @@ mod tests {
             env_setup_name: "setup.bash".into(),
             env_setup: ":".into(),
             env_fingerprint: "test".into(),
+            rerun_if: None,
             env_vars: HashMap::new(),
             outputs: vec![],
             toml_dir: "/job".into(),
@@ -595,6 +633,39 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
         )
+    }
+
+    #[tokio::test]
+    async fn rebuild_is_snapshotted_at_job_creation() -> Result<()> {
+        let mut store = database().await?;
+        assert!(matches!(
+            store.request_env_rebuild("test").await,
+            Err(StoreError::UnknownEnv(_))
+        ));
+        let mut manifest = job();
+        manifest.rerun_if = Some("test -f update".into());
+        let first = store.create_job(&manifest, []).await?;
+        store.request_env_rebuild("test").await?;
+        store.request_env_rebuild("test").await?;
+        let second = store.create_job(&manifest, []).await?;
+        let first_run = store.job(first).await?.unwrap();
+        let second_run = store.job(second).await?.unwrap();
+        assert_eq!(first_run.env_generation, 0);
+        assert_eq!(second_run.env_generation, 2);
+        assert_eq!(second_run.rerun_if, manifest.rerun_if);
+        assert!(first_run.run_token.is_some());
+        assert_ne!(first_run.run_token, second_run.run_token);
+
+        // Jobs created before the migration have no policy snapshot.
+        sqlx::query("DELETE FROM job_env_policy WHERE job_id=?")
+            .bind(first)
+            .execute(&mut store.conn)
+            .await?;
+        let legacy = store.job(first).await?.unwrap();
+        assert_eq!(legacy.env_generation, 0);
+        assert!(legacy.run_token.is_none());
+        assert!(legacy.rerun_if.is_none());
+        Ok(())
     }
 
     #[tokio::test]

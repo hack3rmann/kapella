@@ -51,6 +51,7 @@ pub enum IpcRequest {
         patterns: Vec<String>,
     },
     Status,
+    RebuildEnv { id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

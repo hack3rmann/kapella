@@ -50,6 +50,9 @@ async fn main() {
                 .unwrap_or_else(|e| panic!("job directory: {}", e.chain())),
         },
         ArgCommand::Add { id, patterns } => IpcRequest::AddPatterns { id, patterns },
+        ArgCommand::Env {
+            command: EnvCommand::Rebuild { id },
+        } => IpcRequest::RebuildEnv { id },
         ArgCommand::Status => IpcRequest::Status,
     };
 
@@ -108,6 +111,11 @@ struct Args {
 #[derive(Subcommand, Debug)]
 #[command(version, about, long_about = None)]
 enum ArgCommand {
+    /// Manage worker environments
+    Env {
+        #[command(subcommand)]
+        command: EnvCommand,
+    },
     /// Start a job from a directory containing Kapella.toml
     Start {
         /// Job directory (must contain Kapella.toml)
@@ -122,6 +130,12 @@ enum ArgCommand {
     },
     /// Show queue status
     Status,
+}
+
+#[derive(Subcommand, Debug)]
+enum EnvCommand {
+    /// Force setup on each worker the next time a new job uses this environment
+    Rebuild { id: String },
 }
 
 #[cfg(test)]

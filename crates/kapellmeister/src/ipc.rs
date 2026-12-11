@@ -100,95 +100,48 @@ async fn handle_ipc(
             Err(error) => return Err(error),
         };
 
-        let response = match request {
-            IpcRequest::StartJob { job_dir } => {
-                let corr = demux.next_corr();
-                let reply_rx = demux.register(corr).await;
-                cmd_tx
-                    .send_async(StoreCmd::StartJob { corr, job_dir })
-                    .await
-                    .map_err(|error| {
-                        cbor2::de::Error::Io(io::Error::other(error.chain().to_string()))
-                    })?;
-                match reply_rx.recv_async().await {
-                    Ok(StoreReply::StartJob {
-                        result: Ok(message),
-                        ..
-                    }) => IpcResponse::Ok { message },
-                    Ok(StoreReply::StartJob {
-                        result: Err(error), ..
-                    }) => IpcResponse::Err {
-                        message: error.chain().to_string(),
-                    },
-                    Ok(other) => IpcResponse::Err {
-                        message: format!("unexpected store reply: {other:?}"),
-                    },
-                    Err(error) => IpcResponse::Err {
-                        message: error.chain().to_string(),
-                    },
-                }
-            }
+        let corr = demux.next_corr();
+        let reply_rx = demux.register(corr).await;
+        let command = match request {
+            IpcRequest::StartJob { job_dir } => StoreCmd::StartJob { corr, job_dir },
             IpcRequest::AddPatterns { id, patterns } => {
-                let corr = demux.next_corr();
-                let reply_rx = demux.register(corr).await;
-                cmd_tx
-                    .send_async(StoreCmd::AddPatterns { corr, id, patterns })
-                    .await
-                    .map_err(|error| {
-                        cbor2::de::Error::Io(io::Error::other(error.chain().to_string()))
-                    })?;
-                match reply_rx.recv_async().await {
-                    Ok(StoreReply::AddPatterns {
-                        result: Ok(message),
-                        ..
-                    }) => IpcResponse::Ok { message },
-                    Ok(StoreReply::AddPatterns {
-                        result: Err(error), ..
-                    }) => IpcResponse::Err {
-                        message: error.chain().to_string(),
-                    },
-                    Ok(other) => IpcResponse::Err {
-                        message: format!("unexpected store reply: {other:?}"),
-                    },
-                    Err(error) => IpcResponse::Err {
-                        message: error.chain().to_string(),
-                    },
-                }
+                StoreCmd::AddPatterns { corr, id, patterns }
             }
-            IpcRequest::Status => {
-                let corr = demux.next_corr();
-                let reply_rx = demux.register(corr).await;
-                cmd_tx
-                    .send_async(StoreCmd::Status { corr })
-                    .await
-                    .map_err(|error| {
-                        cbor2::de::Error::Io(io::Error::other(error.chain().to_string()))
-                    })?;
-                match reply_rx.recv_async().await {
-                    Ok(StoreReply::Status {
-                        result: Ok(status), ..
-                    }) => IpcResponse::Status {
-                        pending: status.pending,
-                        leased: status.leased,
-                        done: status.done,
-                        failed: status.failed,
-                        active_job: status.active_job,
-                    },
-                    Ok(StoreReply::Status {
-                        result: Err(error), ..
-                    }) => IpcResponse::Err {
-                        message: error.chain().to_string(),
-                    },
-                    Ok(other) => IpcResponse::Err {
-                        message: format!("unexpected store reply: {other:?}"),
-                    },
-                    Err(error) => IpcResponse::Err {
-                        message: error.chain().to_string(),
-                    },
-                }
-            }
+            IpcRequest::RebuildEnv { id } => StoreCmd::RebuildEnv { corr, id },
+            IpcRequest::Status => StoreCmd::Status { corr },
         };
-
+        cmd_tx
+            .send_async(command)
+            .await
+            .map_err(|error| cbor2::de::Error::Io(io::Error::other(error.chain().to_string())))?;
+        let response = match reply_rx.recv_async().await {
+            Ok(StoreReply::Message {
+                result: Ok(message),
+                ..
+            }) => IpcResponse::Ok { message },
+            Ok(StoreReply::Message {
+                result: Err(error), ..
+            }) => IpcResponse::Err {
+                message: error.chain().to_string(),
+            },
+            Ok(StoreReply::Status {
+                result: Ok(status), ..
+            }) => IpcResponse::Status {
+                pending: status.pending,
+                leased: status.leased,
+                done: status.done,
+                failed: status.failed,
+                active_job: status.active_job,
+            },
+            Ok(StoreReply::Status {
+                result: Err(error), ..
+            }) => IpcResponse::Err {
+                message: error.chain().to_string(),
+            },
+            Err(error) => IpcResponse::Err {
+                message: error.chain().to_string(),
+            },
+        };
         let write = select! {
             _ = cancel.cancelled() => return Ok(()),
             result = write_value(&mut stream, &response) => result,
