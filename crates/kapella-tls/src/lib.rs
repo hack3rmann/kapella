@@ -1,9 +1,11 @@
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
+pub use tokio_rustls::client::TlsStream as ClientStream;
 use tokio_rustls::rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::WebPkiClientVerifier,
 };
+pub use tokio_rustls::server::TlsStream as ServerStream;
 pub use tokio_rustls::{TlsAcceptor, TlsConnector, rustls::pki_types::ServerName};
 
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,19 +52,25 @@ impl Credentials {
         let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
             .build()
             .map_err(io::Error::other)?;
-        let config = ServerConfig::builder()
+        let mut config = ServerConfig::builder()
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
             .map_err(io::Error::other)?;
+        config.alpn_protocols = vec![b"kapella-control/1".to_vec(), b"kapella-data/1".to_vec()];
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
-    pub async fn client(&self) -> io::Result<TlsConnector> {
+    pub async fn client(&self, control: bool) -> io::Result<TlsConnector> {
         let (roots, certs, key) = self.load().await?;
-        let config = ClientConfig::builder()
+        let mut config = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_client_auth_cert(certs, key)
             .map_err(io::Error::other)?;
+        config.alpn_protocols = vec![if control {
+            b"kapella-control/1".to_vec()
+        } else {
+            b"kapella-data/1".to_vec()
+        }];
         Ok(TlsConnector::from(Arc::new(config)))
     }
 }
@@ -92,4 +100,17 @@ pub fn verify_role(chain: Option<&[CertificateDer<'_>]>, role: Peer) -> io::Resu
             "peer certificate lacks required extended key usage",
         ))
     }
+}
+
+/// Common name signed by the cluster CA, when the certificate carries one.
+pub fn peer_name(leaf: &CertificateDer<'_>) -> Option<String> {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    let (_, cert) = X509Certificate::from_der(leaf).ok()?;
+    cert.subject()
+        .iter_common_name()
+        .next()?
+        .as_str()
+        .ok()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
 }

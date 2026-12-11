@@ -1,3 +1,4 @@
+use kapella_job_info::{WorkerDecision, WorkerState, WorkerStatus};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteRow};
 use sqlx::{Connection, Row};
@@ -28,6 +29,10 @@ pub enum StoreError {
     },
     #[error("unknown [env].id: {0}")]
     UnknownEnv(String),
+    #[error("unknown worker: {0}")]
+    UnknownWorker(String),
+    #[error(transparent)]
+    InvalidControl(#[from] std::io::Error),
     #[error("missing job {job_id} for item {item_id}")]
     MissingJob { job_id: i64, item_id: i64 },
     #[error("unknown job status: {0}")]
@@ -152,9 +157,11 @@ pub struct StatusCounts {
     pub done: u64,
     pub failed: u64,
     pub active_job: Option<String>,
+    pub workers: Vec<WorkerStatus>,
 }
 
 pub struct Store {
+    last_seen: HashMap<String, std::time::Instant>,
     conn: SqliteConnection,
 }
 
@@ -174,7 +181,10 @@ impl Store {
             .create_if_missing(true);
 
         let conn = SqliteConnection::connect_with(&options).await?;
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            last_seen: HashMap::new(),
+        };
         store.migrate().await?;
         Ok(store)
     }
@@ -257,10 +267,23 @@ impl Store {
         sqlx::query("CREATE INDEX IF NOT EXISTS item_result_keys ON items(job_id, rel_path)")
             .execute(&mut self.conn)
             .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS workers (
+                name TEXT PRIMARY KEY, ip TEXT NOT NULL, session INTEGER UNIQUE,
+                item_id INTEGER, started_at INTEGER
+            )",
+        )
+        .execute(&mut self.conn)
+        .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS worker_control(name TEXT PRIMARY KEY, desired TEXT NOT NULL, applied TEXT)")
+            .execute(&mut self.conn).await?;
         Ok(())
     }
 
     pub async fn resume_leased(&mut self) -> Result<u64> {
+        sqlx::query("UPDATE workers SET session=NULL, item_id=NULL, started_at=NULL")
+            .execute(&mut self.conn)
+            .await?;
         let result =
             sqlx::query("UPDATE items SET status = ?1, leased_at = NULL WHERE status = ?2")
                 .bind(ItemStatus::Pending.as_str())
@@ -544,6 +567,106 @@ impl Store {
         Ok(())
     }
 
+    pub async fn control(
+        &mut self,
+        name: &str,
+        duration: Option<std::time::Duration>,
+    ) -> Result<WorkerDecision> {
+        let next = WorkerDecision::new(duration, true)?;
+        let result=sqlx::query("INSERT INTO worker_control(name,desired) SELECT name,? FROM workers WHERE name=? ON CONFLICT(name) DO UPDATE SET desired=excluded.desired")
+            .bind(serde_json::to_string(&next)?).bind(name).execute(&mut self.conn).await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::UnknownWorker(name.into()));
+        }
+        Ok(next)
+    }
+
+    pub async fn sync_worker(
+        &mut self,
+        name: &str,
+        ip: &str,
+        applied: WorkerDecision,
+    ) -> Result<WorkerDecision> {
+        sqlx::query("INSERT OR IGNORE INTO workers(name,ip) VALUES(?,?)")
+            .bind(name)
+            .bind(ip)
+            .execute(&mut self.conn)
+            .await?;
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT desired FROM worker_control WHERE name=?")
+                .bind(name)
+                .fetch_optional(&mut self.conn)
+                .await?;
+        let desired: WorkerDecision = stored
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        let latest = if applied.newer(desired) {
+            applied
+        } else {
+            desired
+        };
+        sqlx::query(
+            "INSERT INTO worker_control(name,desired,applied) VALUES(?,?,?)
+                ON CONFLICT(name) DO UPDATE SET desired=excluded.desired,applied=excluded.applied
+                WHERE desired!=excluded.desired OR applied IS NOT excluded.applied",
+        )
+        .bind(name)
+        .bind(serde_json::to_string(&latest)?)
+        .bind(serde_json::to_string(&applied)?)
+        .execute(&mut self.conn)
+        .await?;
+        self.last_seen
+            .insert(name.to_owned(), std::time::Instant::now());
+        Ok(latest)
+    }
+
+    pub async fn available(&mut self, session: i64) -> Result<bool> {
+        let row=sqlx::query("SELECT c.desired FROM workers w LEFT JOIN worker_control c USING(name) WHERE session=? AND item_id IS NULL")
+            .bind(session).fetch_optional(&mut self.conn).await?;
+        let Some(row) = row else { return Ok(false) };
+        let desired: Option<String> = row.try_get(0)?;
+        Ok(!desired
+            .map(|s| serde_json::from_str::<WorkerDecision>(&s))
+            .transpose()?
+            .unwrap_or_default()
+            .suspended())
+    }
+
+    pub async fn worker_connected(&mut self, session: i64, name: &str, ip: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO workers(name, ip, session) VALUES(?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET ip=excluded.ip, session=excluded.session,
+                 item_id=NULL, started_at=NULL
+             WHERE workers.session IS NULL OR workers.session < excluded.session",
+        )
+        .bind(name)
+        .bind(ip)
+        .bind(session)
+        .execute(&mut self.conn)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn worker_assignment(&mut self, session: i64, item_id: Option<i64>) -> Result<()> {
+        sqlx::query("UPDATE workers SET item_id=?,started_at=? WHERE session=?")
+            .bind(item_id)
+            .bind(item_id.map(|_| now_secs()))
+            .bind(session)
+            .execute(&mut self.conn)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn worker_disconnected(&mut self, session: i64) -> Result<()> {
+        sqlx::query("UPDATE workers SET session=NULL,item_id=NULL,started_at=NULL WHERE session=?")
+            .bind(session)
+            .execute(&mut self.conn)
+            .await?;
+        Ok(())
+    }
+
     pub async fn status(&mut self) -> Result<StatusCounts> {
         let mut counts = StatusCounts::default();
         let rows = sqlx::query(STATUS_COUNTS_SQL)
@@ -563,6 +686,61 @@ impl Store {
         }
 
         counts.active_job = self.active_job().await?.map(|job| job.logical_id);
+        let rows = sqlx::query(
+            "SELECT w.name, w.ip, w.session, w.item_id, w.started_at, i.path, j.logical_id, c.desired,c.applied
+             FROM workers w LEFT JOIN items i ON i.id=w.item_id
+             LEFT JOIN jobs j ON j.id=i.job_id LEFT JOIN worker_control c ON c.name=w.name ORDER BY w.name",
+        )
+        .fetch_all(&mut self.conn)
+        .await?;
+        for row in rows {
+            let state = match (
+                row.try_get::<Option<i64>, _>("session")?,
+                row.try_get::<Option<i64>, _>("item_id")?,
+            ) {
+                (None, _) => WorkerState::Offline,
+                (Some(_), None) => WorkerState::Idle,
+                (Some(_), Some(item_id)) => WorkerState::Busy {
+                    job_id: row.try_get("logical_id")?,
+                    item_id,
+                    path: PathBuf::from(row.try_get::<String, _>("path")?),
+                    elapsed_secs: now_secs().saturating_sub(row.try_get("started_at")?).max(0)
+                        as u64,
+                },
+            };
+            let parse = |col: &str| -> Result<Option<WorkerDecision>> {
+                Ok(row
+                    .try_get::<Option<String>, _>(col)?
+                    .map(|s| serde_json::from_str(&s))
+                    .transpose()?)
+            };
+            let desired = parse("desired")?;
+            let applied = parse("applied")?;
+            let name: String = row.try_get("name")?;
+            let recent = self
+                .last_seen
+                .get(&name)
+                .is_some_and(|seen| seen.elapsed() < std::time::Duration::from_secs(5));
+            let state = match applied
+                .filter(|d| d.suspended() && recent)
+                .and_then(|d| d.until_ns)
+            {
+                Some(ns) => WorkerState::Suspended {
+                    suspended_until: humantime::format_rfc3339_nanos(
+                        UNIX_EPOCH + std::time::Duration::from_nanos(ns as u64),
+                    )
+                    .to_string(),
+                },
+                None => state,
+            };
+            counts.workers.push(WorkerStatus {
+                last_applied: applied.filter(|d| d.issued_ns != 0),
+                pending_command: desired.filter(|_| desired != applied),
+                name,
+                ip: row.try_get("ip")?,
+                state,
+            });
+        }
         Ok(counts)
     }
 }
@@ -603,7 +781,10 @@ mod tests {
     use super::*;
     async fn database() -> Result<Store> {
         let conn = SqliteConnection::connect("sqlite::memory:").await?;
-        let mut store = Store { conn };
+        let mut store = Store {
+            conn,
+            last_seen: HashMap::new(),
+        };
         store.migrate().await?;
         Ok(store)
     }
@@ -633,6 +814,37 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
         )
+    }
+
+    #[tokio::test]
+    async fn pause_reconciles_offline_changes_and_gates_leases() -> Result<()> {
+        let mut store = database().await?;
+        let ip = std::net::Ipv4Addr::LOCALHOST.to_string();
+        store.worker_connected(1, "one", &ip).await?;
+        let pause = store
+            .control("one", Some(std::time::Duration::from_secs(60)))
+            .await?;
+        assert!(!store.available(1).await?);
+        assert_eq!(
+            store.status().await?.workers[0].pending_command,
+            Some(pause)
+        );
+        let initial = WorkerDecision::default();
+        assert_eq!(store.sync_worker("one", &ip, initial).await?, pause);
+        store.sync_worker("one", &ip, pause).await?;
+        assert!(matches!(
+            store.status().await?.workers[0].state,
+            WorkerState::Suspended { .. }
+        ));
+        let resume = WorkerDecision {
+            issued_ns: pause.issued_ns + 1,
+            coordinator: false,
+            until_ns: None,
+        };
+        assert_eq!(store.sync_worker("one", &ip, resume).await?, resume);
+        assert!(store.available(1).await?);
+        assert_eq!(store.sync_worker("one", &ip, pause).await?, resume);
+        Ok(())
     }
 
     #[tokio::test]
@@ -685,6 +897,23 @@ mod tests {
         ));
         assert_eq!(store.status().await?.pending, 1);
         assert_eq!(store.insert_items(id, [item("x.off")]).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_disconnect_and_restart_preserve_known_worker() -> Result<()> {
+        let mut store = database().await?;
+        let previous_ip = std::net::Ipv4Addr::LOCALHOST.to_string();
+        let current_ip = std::net::Ipv6Addr::LOCALHOST.to_string();
+        store.worker_connected(1, "node", &previous_ip).await?;
+        store.worker_connected(2, "node", &current_ip).await?;
+        store.worker_disconnected(1).await?;
+        assert_eq!(store.status().await?.workers[0].state, WorkerState::Idle);
+        store.resume_leased().await?;
+        let workers = store.status().await?.workers;
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].ip, current_ip);
+        assert_eq!(workers[0].state, WorkerState::Offline);
         Ok(())
     }
 }

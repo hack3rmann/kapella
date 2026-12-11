@@ -108,6 +108,19 @@ async fn handle_ipc(
                 StoreCmd::AddPatterns { corr, id, patterns }
             }
             IpcRequest::RebuildEnv { id } => StoreCmd::RebuildEnv { corr, id },
+            IpcRequest::Worker {
+                name: Some(name),
+                duration,
+            } => StoreCmd::Control {
+                corr,
+                name,
+                duration,
+            },
+            IpcRequest::Worker { name: None, .. } => {
+                return Err(cbor2::de::Error::Io(io::Error::other(
+                    "missing worker name",
+                )));
+            }
             IpcRequest::Status => StoreCmd::Status { corr },
         };
         cmd_tx
@@ -115,6 +128,9 @@ async fn handle_ipc(
             .await
             .map_err(|error| cbor2::de::Error::Io(io::Error::other(error.chain().to_string())))?;
         let response = match reply_rx.recv_async().await {
+            Ok(StoreReply::WorkerRequested { name, decision, .. }) => {
+                IpcResponse::WorkerRequested { name, decision }
+            }
             Ok(StoreReply::Message {
                 result: Ok(message),
                 ..
@@ -132,6 +148,7 @@ async fn handle_ipc(
                 done: status.done,
                 failed: status.failed,
                 active_job: status.active_job,
+                workers: status.workers,
             },
             Ok(StoreReply::Status {
                 result: Err(error), ..

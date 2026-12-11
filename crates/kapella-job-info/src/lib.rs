@@ -45,26 +45,114 @@ pub struct KapellaJobResult {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IpcRequest {
-    StartJob { job_dir: PathBuf },
+    StartJob {
+        job_dir: PathBuf,
+    },
     AddPatterns {
         id: String,
         patterns: Vec<String>,
     },
     Status,
-    RebuildEnv { id: String },
+    RebuildEnv {
+        id: String,
+    },
+    Worker {
+        name: Option<String>,
+        duration: Option<std::time::Duration>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkerStatus {
+    pub name: String,
+    pub ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_applied: Option<WorkerDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_command: Option<WorkerDecision>,
+    #[serde(flatten)]
+    pub state: WorkerState,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WorkerState {
+    Suspended {
+        suspended_until: String,
+    },
+    Offline,
+    Idle,
+    Busy {
+        job_id: String,
+        item_id: i64,
+        path: PathBuf,
+        elapsed_secs: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IpcResponse {
-    Ok { message: String },
+    WorkerRequested {
+        name: String,
+        decision: WorkerDecision,
+    },
+    Ok {
+        message: String,
+    },
     Status {
         pending: u64,
         leased: u64,
         done: u64,
         failed: u64,
         active_job: Option<String>,
+        #[serde(default)]
+        workers: Vec<WorkerStatus>,
     },
-    Err { message: String },
+    Err {
+        message: String,
+    },
+}
+
+/// Last writer wins; coordinator breaks ties between independent clocks.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct WorkerDecision {
+    pub issued_ns: i64,
+    pub coordinator: bool,
+    pub until_ns: Option<i64>,
+}
+
+impl WorkerDecision {
+    pub fn now_ns() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .min(i64::MAX as u128) as i64
+    }
+
+    pub fn new(duration: Option<std::time::Duration>, coordinator: bool) -> io::Result<Self> {
+        let issued_ns = Self::now_ns();
+        let until_ns = duration
+            .map(|d| {
+                let ns = i64::try_from(d.as_nanos()).ok().filter(|v| *v > 0);
+                ns.and_then(|v| issued_ns.checked_add(v))
+                    .ok_or_else(|| io::Error::other("invalid suspension duration"))
+            })
+            .transpose()?;
+        Ok(Self {
+            issued_ns,
+            coordinator,
+            until_ns,
+        })
+    }
+
+    pub fn newer(self, other: Self) -> bool {
+        (self.issued_ns, self.coordinator) > (other.issued_ns, other.coordinator)
+    }
+
+    pub fn suspended(self) -> bool {
+        self.until_ns.is_some_and(|end| end > Self::now_ns())
+    }
 }
 
 pub fn cap_log(mut bytes: Vec<u8>) -> Vec<u8> {

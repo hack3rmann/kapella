@@ -30,20 +30,17 @@ async fn connect<'a>(
 async fn main() {
     let args = Args::parse();
 
-    let mut ipc = connect(
-        args.socket.as_deref(),
-        &runtime_dir().join("ipc.sock"),
-        Path::new(SYSTEM_SOCKET),
-    )
-    .await
-    .unwrap_or_else(|(path, error)| {
-        panic!(
-            "failed to connect to kapellmeister ipc socket ({}): {}",
-            path.display(),
-            error.chain()
-        )
+    let local_worker = matches!(&args.command, ArgCommand::Worker { worker: None, .. });
+    let personal = runtime_dir().join(if local_worker {
+        "worker.sock"
+    } else {
+        "ipc.sock"
     });
-
+    let system = if local_worker {
+        "/run/kapella-worker/worker.sock"
+    } else {
+        SYSTEM_SOCKET
+    };
     let request = match args.command {
         ArgCommand::Start { job } => IpcRequest::StartJob {
             job_dir: std::path::absolute(job)
@@ -53,8 +50,30 @@ async fn main() {
         ArgCommand::Env {
             command: EnvCommand::Rebuild { id },
         } => IpcRequest::RebuildEnv { id },
+        ArgCommand::Worker { worker, action } => {
+            let duration = match action {
+                WorkerAction::Suspend { duration } => Some(duration),
+                WorkerAction::Resume => None,
+            };
+            kapella_job_info::WorkerDecision::new(duration, false)
+                .unwrap_or_else(|e| panic!("{}", e.chain()));
+            IpcRequest::Worker {
+                name: worker,
+                duration,
+            }
+        }
         ArgCommand::Status => IpcRequest::Status,
     };
+
+    let mut ipc = connect(args.socket.as_deref(), &personal, Path::new(system))
+        .await
+        .unwrap_or_else(|(path, error)| {
+            panic!(
+                "failed to connect to IPC socket ({}): {}",
+                path.display(),
+                error.chain()
+            )
+        });
 
     write_value(&mut ipc, &request)
         .await
@@ -66,6 +85,35 @@ async fn main() {
     });
 
     match response {
+        IpcResponse::WorkerRequested { name, decision } => {
+            let confirm = async {
+                loop {
+                    write_value(&mut ipc, &IpcRequest::Status)
+                        .await
+                        .map_err(io::Error::other)?;
+                    let status = read_value(&mut ipc).await.map_err(io::Error::other)?;
+                    let IpcResponse::Status { workers, .. } = status else {
+                        return Err(io::Error::other("expected status"));
+                    };
+                    let worker = workers
+                        .into_iter()
+                        .find(|w| w.name == name)
+                        .ok_or_else(|| io::Error::other("worker missing from status"))?;
+                    if worker.last_applied == Some(decision) {
+                        return Ok("confirmed");
+                    }
+                    if worker.pending_command != Some(decision) {
+                        return Ok("superseded");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+            };
+            let state = tokio::time::timeout(std::time::Duration::from_secs(4), confirm)
+                .await
+                .unwrap_or(Ok("queued; awaiting worker confirmation"))
+                .unwrap_or_else(|e| panic!("{}", e.chain()));
+            println!("{name}: {state}");
+        }
         IpcResponse::Ok { message } => {
             println!("{message}");
         }
@@ -75,9 +123,11 @@ async fn main() {
             done,
             failed,
             active_job,
+            workers,
         } => {
             let status = serde_json::json!({
                 "active_job": active_job,
+                "workers": workers,
                 "pending": pending,
                 "leased": leased,
                 "done": done,
@@ -111,6 +161,13 @@ struct Args {
 #[derive(Subcommand, Debug)]
 #[command(version, about, long_about = None)]
 enum ArgCommand {
+    /// Control the local worker, or target a named worker through the master
+    Worker {
+        #[arg(long, global = true)]
+        worker: Option<String>,
+        #[command(subcommand)]
+        action: WorkerAction,
+    },
     /// Manage worker environments
     Env {
         #[command(subcommand)]
@@ -130,6 +187,15 @@ enum ArgCommand {
     },
     /// Show queue status
     Status,
+}
+
+#[derive(Subcommand, Debug)]
+enum WorkerAction {
+    Suspend {
+        #[arg(default_value = "12h", value_parser = humantime::parse_duration)]
+        duration: std::time::Duration,
+    },
+    Resume,
 }
 
 #[derive(Subcommand, Debug)]

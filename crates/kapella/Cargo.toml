@@ -8,6 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+humantime = "2"
 kapella-runtime-dir.workspace = true
 kapella-job-info.workspace = true
 clap.workspace = true

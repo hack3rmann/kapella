@@ -7,6 +7,10 @@ After=network-online.target kapella-runner.socket
 [Service]
 User=musikant
 Group=musikant
+StateDirectory=musikant
+StateDirectoryMode=0700
+Environment=XDG_DATA_HOME=/var/lib/musikant KAPELLA_WORKER_RUNTIME=/run/kapella-worker
+ReadWritePaths=/run/kapella-worker
 EnvironmentFile=/etc/kapella/musikant.env
 LoadCredential=tls.key:/etc/kapella/tls.key
 ExecStart=/usr/local/bin/musikant --master ${KAPELLA_MASTER} --tls-ca /etc/kapella/ca.pem --tls-cert /etc/kapella/tls.pem --tls-key %d/tls.key

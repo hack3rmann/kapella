@@ -54,6 +54,11 @@ where
 
 #[derive(Debug)]
 pub enum StoreCmd {
+    Control {
+        corr: u64,
+        name: String,
+        duration: Option<std::time::Duration>,
+    },
     RebuildEnv {
         corr: u64,
         id: String,
@@ -74,6 +79,11 @@ pub enum StoreCmd {
 
 #[derive(Debug)]
 pub enum StoreReply {
+    WorkerRequested {
+        corr: u64,
+        name: String,
+        decision: kapella_job_info::WorkerDecision,
+    },
     Message {
         corr: u64,
         result: Result<String, JobError>,
@@ -87,7 +97,9 @@ pub enum StoreReply {
 impl StoreReply {
     pub fn corr(&self) -> u64 {
         match self {
-            Self::Message { corr, .. } | Self::Status { corr, .. } => *corr,
+            Self::WorkerRequested { corr, .. }
+            | Self::Message { corr, .. }
+            | Self::Status { corr, .. } => *corr,
         }
     }
 }
@@ -100,15 +112,35 @@ pub struct LeasedWork {
 
 #[derive(Debug)]
 pub enum ItemResult {
+    Sync {
+        session: i64,
+        fingerprint: [u8; 32],
+        name: String,
+        ip: String,
+        applied: kapella_job_info::WorkerDecision,
+        reply: Sender<kapella_job_info::WorkerDecision>,
+    },
+    Next {
+        name: String,
+        binding: Option<(i64, [u8; 32])>,
+        session: i64,
+        reply: Sender<Option<LeasedWork>>,
+    },
+    Connected {
+        session: i64,
+        name: String,
+        ip: String,
+    },
+    Disconnected {
+        session: i64,
+    },
     Complete {
+        session: i64,
         item_id: i64,
         status: ItemStatus,
         exit_code: i32,
         stderr: String,
         result_dir: Option<PathBuf>,
-    },
-    Requeue {
-        item_id: i64,
     },
 }
 
@@ -116,60 +148,26 @@ pub async fn run(
     mut store: Store,
     cmd_rx: Receiver<StoreCmd>,
     reply_tx: Sender<StoreReply>,
-    work_tx: Sender<LeasedWork>,
     result_rx: Receiver<ItemResult>,
     cancel: CancellationToken,
 ) {
-    let mut outbound: Option<LeasedWork> = None;
-
+    let mut controls = std::collections::HashMap::new();
+    let mut leases = std::collections::HashMap::new();
     loop {
-        if outbound.is_none() {
-            match store.lease_next().await {
-                Ok(Some((job, item))) => {
-                    outbound = Some(LeasedWork { job, item });
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    error!(error = %error.chain(), "lease_next failed");
-                }
-            }
-        }
-
         select! {
-            _ = cancel.cancelled() => {
-                if let Some(work) = outbound.take() {
-                    let _ = store.requeue_item(work.item.id).await;
-                }
-                break;
-            }
+            _ = cancel.cancelled() => break,
             cmd = cmd_rx.recv_async() => {
                 let Ok(cmd) = cmd else { break };
                 handle_cmd(&mut store, &reply_tx, cmd, cancel.child_token()).await;
             }
             result = result_rx.recv_async() => {
                 let Ok(result) = result else { break };
-                if let Err(error) = handle_result(&mut store, result).await {
+                if let Err(error) = handle_result(&mut store,&mut leases,&mut controls, result).await {
                     error!(error = %error.chain(), "failed to apply item result");
-                }
-            }
-            send = send_outbound(&work_tx, outbound.as_ref()), if outbound.is_some() => {
-                match send {
-                    Ok(()) => outbound = None,
-                    Err(_) => break,
                 }
             }
         }
     }
-}
-
-async fn send_outbound(
-    work_tx: &Sender<LeasedWork>,
-    outbound: Option<&LeasedWork>,
-) -> Result<(), flume::SendError<LeasedWork>> {
-    let work = outbound
-        .expect("send_outbound called without outbound")
-        .clone();
-    work_tx.send_async(work).await
 }
 
 async fn handle_cmd(
@@ -179,6 +177,24 @@ async fn handle_cmd(
     cancel: CancellationToken,
 ) {
     match cmd {
+        StoreCmd::Control {
+            corr,
+            name,
+            duration,
+        } => {
+            let reply = match store.control(&name, duration).await {
+                Ok(decision) => StoreReply::WorkerRequested {
+                    corr,
+                    name,
+                    decision,
+                },
+                Err(error) => StoreReply::Message {
+                    corr,
+                    result: Err(error.into()),
+                },
+            };
+            _ = reply_tx.send_async(reply).await;
+        }
         StoreCmd::StartJob { corr, job_dir } => {
             let result = start_job(store, job_dir, cancel.child_token()).await;
             _ = reply_tx
@@ -212,20 +228,97 @@ async fn handle_cmd(
     }
 }
 
-async fn handle_result(store: &mut Store, result: ItemResult) -> Result<(), StoreError> {
+async fn handle_result(
+    store: &mut Store,
+    leases: &mut std::collections::HashMap<i64, i64>,
+    controls: &mut std::collections::HashMap<String, (i64, [u8; 32], std::time::Instant)>,
+    result: ItemResult,
+) -> Result<(), StoreError> {
     match result {
+        ItemResult::Sync {
+            session,
+            fingerprint,
+            name,
+            ip,
+            applied,
+            reply,
+        } => {
+            if controls
+                .get(&name)
+                .is_some_and(|(current, _, _)| *current > session)
+            {
+                return Ok(());
+            }
+            controls.insert(
+                name.clone(),
+                (session, fingerprint, std::time::Instant::now()),
+            );
+            let decision = store.sync_worker(&name, &ip, applied).await?;
+            let _ = reply.try_send(decision);
+            Ok(())
+        }
+        ItemResult::Next {
+            session,
+            name,
+            binding,
+            reply,
+        } => {
+            let valid = match (controls.get(&name), binding) {
+                (Some((control, key, seen)), Some((claim, cert))) => {
+                    *control == claim
+                        && *key == cert
+                        && seen.elapsed() < std::time::Duration::from_secs(8)
+                }
+                (None, None) => true, // Existing transport during rolling upgrades.
+                _ => false,
+            };
+            if !valid {
+                return Ok(());
+            } // Closing reply ends the obsolete data connection.
+            let work = if store.available(session).await? {
+                store.lease_next().await?
+            } else {
+                None
+            };
+            if let Some((job, item)) = work {
+                leases.insert(session, item.id);
+                store.worker_assignment(session, Some(item.id)).await?;
+                let id = item.id;
+                if reply.try_send(Some(LeasedWork { job, item })).is_err() {
+                    store.requeue_item(id).await?;
+                    leases.remove(&session);
+                }
+            } else {
+                let _ = reply.try_send(None);
+            }
+            Ok(())
+        }
+        ItemResult::Connected { session, name, ip } => {
+            store.worker_connected(session, &name, &ip).await
+        }
+        ItemResult::Disconnected { session } => {
+            if let Some(id) = leases.remove(&session) {
+                store.requeue_item(id).await?;
+            }
+            store.worker_disconnected(session).await
+        }
         ItemResult::Complete {
+            session,
             item_id,
             status,
             exit_code,
             stderr,
             result_dir,
         } => {
+            if leases.get(&session) != Some(&item_id) {
+                return Ok(());
+            }
+            store.worker_assignment(session, None).await?;
+            leases.remove(&session);
             store
                 .complete_item(item_id, status, exit_code, &stderr, result_dir.as_deref())
                 .await
         }
-        ItemResult::Requeue { item_id } => store.requeue_item(item_id).await,
     }
 }
 

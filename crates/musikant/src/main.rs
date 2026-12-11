@@ -1,3 +1,4 @@
+mod control;
 mod environment;
 
 use cbor2::async_io::tokio::{read_value, write_value};
@@ -18,7 +19,7 @@ use tar::{Archive, Builder};
 use thiserror::Error;
 use tokio::{
     fs, join,
-    net::{TcpStream, UnixStream},
+    net::UnixStream,
     process::Command,
     select,
     signal::unix::SignalKind,
@@ -105,31 +106,10 @@ async fn main() {
                 .await;
                 return Ok(());
             }
-            let tls = args
+            let creds = args
                 .tls
-                .ok_or_else(|| io::Error::other("missing mTLS credentials"))?
-                .client()
-                .await?;
-            let tcp = TcpStream::connect(args.master).await?;
-            let mut socket = tokio::time::timeout(
-                kapella_tls::HANDSHAKE_TIMEOUT,
-                tls.connect(
-                    kapella_tls::ServerName::IpAddress(args.master.ip().into()),
-                    tcp,
-                ),
-            )
-            .await
-            .map_err(io::Error::other)??;
-            kapella_tls::verify_role(
-                socket.get_ref().1.peer_certificates(),
-                kapella_tls::Peer::Master,
-            )?;
-            let mut runner = UnixStream::connect(args.runner_socket).await?;
-            info!(master = %args.master, "authenticated master");
-            select! {
-                _ = cancel.cancelled() => (),
-                result = tokio::io::copy_bidirectional(&mut socket, &mut runner) => { result?; }
-            }
+                .ok_or_else(|| io::Error::other("missing mTLS credentials"))?;
+            control::run(cancel, creds, args.master, args.runner_socket).await?;
             Ok::<_, io::Error>(())
         }
     });
@@ -159,13 +139,16 @@ async fn run_session(cancel: CancellationToken, mut socket: UnixStream, env_root
 
         info!(job_id = job.id.get(), command = %job.command.0, "new request");
 
-        if let Err(error) = tokio::fs::create_dir_all(staging_dir()).await {
+        let staging = std::env::var_os("KAPELLA_RUNNER_STAGING")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| staging_dir().to_owned());
+        if let Err(error) = tokio::fs::create_dir_all(&staging).await {
             panic!("failed to create staging dir: {}", error.chain());
         }
 
-        let input_archive = staging_dir().join(format!("mu-{}-in.tar.gz", job.id.get()));
-        let output_archive = staging_dir().join(format!("mu-{}-out.tar.gz", job.id.get()));
-        let workdir = staging_dir().join(format!("mu-{}-work", job.id.get()));
+        let input_archive = staging.join(format!("mu-{}-in.tar.gz", job.id.get()));
+        let output_archive = staging.join(format!("mu-{}-out.tar.gz", job.id.get()));
+        let workdir = staging.join(format!("mu-{}-work", job.id.get()));
 
         if let Err(error) = stream_to_file(&mut socket, &input_archive, job.archive_len).await {
             error!(error = %error.chain(), "failed to receive archive");

@@ -9,7 +9,7 @@ pub mod store;
 
 use crate::{
     config::{default_store_path, get_default_config_path},
-    store::{DemuxClient, ItemResult, LeasedWork, StoreCmd},
+    store::{DemuxClient, ItemResult, StoreCmd},
 };
 use clap::Parser;
 use display_error_chain::ErrorChainExt as _;
@@ -77,7 +77,6 @@ async fn start() {
 
     let (cmd_tx, cmd_rx) = flume::bounded(32);
     let (reply_tx, reply_rx) = flume::bounded(32);
-    let (work_tx, work_rx) = flume::bounded(32);
     let (result_tx, result_rx) = flume::bounded(32);
     let (register_tx, register_rx) = flume::bounded(32);
 
@@ -88,7 +87,6 @@ async fn start() {
         store,
         cmd_rx,
         reply_tx,
-        work_tx,
         result_rx,
         cancel.child_token(),
     ));
@@ -97,14 +95,7 @@ async fn start() {
         register_rx,
         cancel.child_token(),
     ));
-    let main = tokio::spawn(listen(
-        tls,
-        cancel.clone(),
-        cmd_tx,
-        demux,
-        work_rx,
-        result_tx,
-    ));
+    let main = tokio::spawn(listen(tls, cancel.clone(), cmd_tx, demux, result_tx));
 
     if let Err(error) = wait_main(cancel, main).await {
         error!(error = %error.chain(), "main task failed");
@@ -119,11 +110,10 @@ async fn listen(
     cancel: CancellationToken,
     cmd_tx: flume::Sender<StoreCmd>,
     demux: DemuxClient,
-    work_rx: flume::Receiver<LeasedWork>,
     result_tx: flume::Sender<ItemResult>,
 ) -> io::Result<()> {
     try_join!(
-        music::listen(tls, cancel.child_token(), work_rx, result_tx),
+        music::listen(tls, cancel.child_token(), result_tx),
         ipc::listen(cancel.child_token(), cmd_tx, demux),
     )
     .map(|_| ())

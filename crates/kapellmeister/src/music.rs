@@ -5,18 +5,22 @@ use crate::{
 };
 use cbor2::async_io::tokio::{read_value, write_value};
 use display_error_chain::ErrorChainExt as _;
-use flume::{Receiver, Sender};
+use flume::Sender;
 use kapella_env::{KapellaEnv, KapellaEnvId, KapellaEnvSetup};
 use kapella_job_info::{
     BashCommand, KapellaJob, KapellaJobId, KapellaJobResult, stream_file_to, stream_to_file,
 };
 use kapella_runtime_dir::staging_dir;
 use kapella_store::ItemStatus;
+use sha2::{Digest, Sha256};
+use socket2::{SockRef, TcpKeepalive};
+use std::time::Duration;
 use std::{
     io::{self, ErrorKind},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
 };
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 use tokio::{
     fs,
     net::{TcpListener, TcpStream},
@@ -43,7 +47,6 @@ enum MusicError {
 pub async fn listen(
     tls: kapella_tls::TlsAcceptor,
     cancel: CancellationToken,
-    work_rx: Receiver<LeasedWork>,
     result_tx: Sender<ItemResult>,
 ) -> io::Result<()> {
     let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_MUSIC_PORT));
@@ -52,6 +55,7 @@ pub async fn listen(
 
     info!(address = ?addr, "listening music on");
 
+    let mut session = 0i64;
     loop {
         let (stream, peer) = select! {
             _ = cancel.cancelled() => break,
@@ -66,12 +70,13 @@ pub async fn listen(
             }
         };
 
+        session += 1;
         set.spawn(handle_music(
+            session,
             tls.clone(),
             peer,
             cancel.child_token(),
             stream,
-            work_rx.clone(),
             result_tx.clone(),
         ));
     }
@@ -86,13 +91,19 @@ pub async fn listen(
 }
 
 async fn handle_music(
+    session: i64,
     tls: kapella_tls::TlsAcceptor,
     peer: SocketAddr,
     cancel: CancellationToken,
     stream: TcpStream,
-    work_rx: Receiver<LeasedWork>,
     result_tx: Sender<ItemResult>,
 ) -> Result<(), MusicError> {
+    SockRef::from(&stream).set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10))
+            .with_retries(3),
+    )?;
     let mut stream = select! {
         _ = cancel.cancelled() => return Ok(()),
         result = tokio::time::timeout(kapella_tls::HANDSHAKE_TIMEOUT, tls.accept(stream)) =>
@@ -102,38 +113,110 @@ async fn handle_music(
         stream.get_ref().1.peer_certificates(),
         kapella_tls::Peer::Worker,
     )?;
-    info!(?peer, "authenticated worker");
+    let cert = &stream.get_ref().1.peer_certificates().unwrap()[0];
+    let name = kapella_tls::peer_name(cert)
+        .unwrap_or_else(|| format!("{:x}", Sha256::digest(cert.as_ref())));
+    let fingerprint: [u8; 32] = Sha256::digest(cert.as_ref()).into();
+    if stream.get_ref().1.alpn_protocol() == Some(b"kapella-control/1") {
+        loop {
+            let applied = select! {
+                _=cancel.cancelled()=>return Ok(()),
+                report=tokio::time::timeout(Duration::from_secs(8),read_value(&mut stream))=>report.map_err(io::Error::other)??,
+            };
+            let (reply, rx) = flume::bounded(1);
+            result_tx
+                .send_async(ItemResult::Sync {
+                    name: name.clone(),
+                    ip: peer.ip().to_string(),
+                    applied,
+                    session,
+                    fingerprint,
+                    reply,
+                })
+                .await?;
+            let desired = rx.recv_async().await.map_err(io::Error::other)?;
+            write_value(&mut stream, &(session, desired)).await?;
+        }
+    }
+    let binding = if stream.get_ref().1.alpn_protocol() == Some(b"kapella-data/1") {
+        let control =
+            tokio::time::timeout(Duration::from_secs(8), read_value::<i64, _>(&mut stream))
+                .await
+                .map_err(io::Error::other)??;
+        Some((control, fingerprint))
+    } else {
+        None
+    };
+    result_tx
+        .send_async(ItemResult::Connected {
+            session,
+            name: name.clone(),
+            ip: peer.ip().to_string(),
+        })
+        .await?;
+    info!(?peer, %name, "authenticated worker");
+    let result = serve_worker(session, &name, binding, &mut stream, cancel, &result_tx).await;
+    result_tx
+        .send_async(ItemResult::Disconnected { session })
+        .await?;
+    result
+}
+
+async fn serve_worker(
+    session: i64,
+    name: &str,
+    binding: Option<(i64, [u8; 32])>,
+    mut stream: &mut kapella_tls::ServerStream<TcpStream>,
+    cancel: CancellationToken,
+    result_tx: &Sender<ItemResult>,
+) -> Result<(), MusicError> {
     loop {
-        let work = select! {
-            _ = cancel.cancelled() => return Ok(()),
-            work = work_rx.recv_async() => {
-                match work {
-                    Ok(work) => work,
-                    Err(_) => return Ok(()),
-                }
+        let mut unexpected = [0u8; 1];
+        let (reply, rx) = flume::bounded(1);
+        result_tx
+            .send_async(ItemResult::Next {
+                session,
+                name: name.to_owned(),
+                binding,
+                reply,
+            })
+            .await?;
+        let Some(LeasedWork { job, item }) = rx.recv_async().await.map_err(io::Error::other)?
+        else {
+            select! {
+                _=cancel.cancelled()=>return Ok(()),
+                _=stream.read(&mut unexpected)=>return Ok(()),
+                _=tokio::time::sleep(Duration::from_millis(200))=>continue,
             }
         };
-
-        let LeasedWork { job, item } = work;
-
         fs::create_dir_all(staging_dir()).await?;
 
-        let input_archive = staging_dir().join(format!("km-{}-{}-in.tar.gz", job.id, item.id));
-        let output_archive = staging_dir().join(format!("km-{}-{}-out.tar.gz", job.id, item.id));
+        let attempt = std::sync::Arc::new(tempfile::tempdir_in(staging_dir())?);
+        let input_archive = attempt.path().join("input.tar.gz");
+        let output_archive = attempt.path().join("output.tar.gz");
 
-        let packed = tokio::task::spawn_blocking({
+        let pack_task = tokio::task::spawn_blocking({
             let root = job.toml_dir.clone();
             let source = item.path.clone();
             let archive = input_archive.clone();
-            move || pack_file_to_tar_gz(&root, &source, &archive)
-        })
-        .await?;
+            let guard = attempt.clone();
+            move || {
+                let _guard = guard;
+                pack_file_to_tar_gz(&root, &source, &archive)
+            }
+        });
+        let packed = select! {
+            _=cancel.cancelled()=>return Ok(()),
+            _=stream.read(&mut unexpected)=>return Ok(()),
+            packed=pack_task=>packed?,
+        };
         let archive_len = match packed {
             Ok(len) => len,
             Err(error) => {
                 let _ = fs::remove_file(&input_archive).await;
                 result_tx
                     .send_async(ItemResult::Complete {
+                        session,
                         item_id: item.id,
                         status: ItemStatus::Failed,
                         exit_code: -1,
@@ -173,9 +256,6 @@ async fn handle_music(
 
         let send = select! {
             _ = cancel.cancelled() => {
-                result_tx
-                    .send_async(ItemResult::Requeue { item_id: item.id })
-                    .await?;
                 return Ok(());
             }
             result = async {
@@ -189,17 +269,11 @@ async fn handle_music(
 
         if let Err(error) = send {
             warn!(error = %error.chain(), "failed to send job; requeue");
-            result_tx
-                .send_async(ItemResult::Requeue { item_id: item.id })
-                .await?;
             return Ok(());
         }
 
         let result = select! {
             _ = cancel.cancelled() => {
-                result_tx
-                    .send_async(ItemResult::Requeue { item_id: item.id })
-                    .await?;
                 return Ok(());
             }
             result = read_value::<KapellaJobResult, _>(&mut stream) => result,
@@ -208,23 +282,14 @@ async fn handle_music(
         let result = match result {
             Ok(result) => result,
             Err(cbor2::de::Error::Io(error)) if error.kind() == ErrorKind::ConnectionReset => {
-                result_tx
-                    .send_async(ItemResult::Requeue { item_id: item.id })
-                    .await?;
                 return Ok(());
             }
             Err(error) => {
-                result_tx
-                    .send_async(ItemResult::Requeue { item_id: item.id })
-                    .await?;
                 return Err(MusicError::from(error));
             }
         };
 
         if result.id != header.id {
-            result_tx
-                .send_async(ItemResult::Requeue { item_id: item.id })
-                .await?;
             return Err(io::Error::other("unexpected result id").into());
         }
         let mut result_dir = None;
@@ -262,7 +327,8 @@ async fn handle_music(
                 }
                 Err(error) => {
                     warn!(error = %error.chain(), "failed to receive outputs archive");
-                    final_status = ItemStatus::Failed;
+                    let _ = fs::remove_file(&output_archive).await;
+                    return Ok(());
                 }
             }
             let _ = fs::remove_file(&output_archive).await;
@@ -273,6 +339,7 @@ async fn handle_music(
         let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
         result_tx
             .send_async(ItemResult::Complete {
+                session,
                 item_id: item.id,
                 status: final_status,
                 exit_code: result.exit_code,

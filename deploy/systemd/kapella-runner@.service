@@ -2,6 +2,11 @@
 Description=Kapella Bash executor
 
 [Service]
+Slice=kapella-work.slice
+KillMode=control-group
+TimeoutStopSec=1s
+Environment=KAPELLA_RUNNER_STAGING=/var/lib/kapella-job/kapella/staging/%i
+ExecStopPost=/usr/bin/rm -rf -- /var/lib/kapella-job/kapella/staging/%i
 User=kapella-job
 Group=kapella-job
 StandardInput=socket

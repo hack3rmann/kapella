@@ -34,3 +34,5 @@ kapella-tls = { path = "../kapella-tls" }
 cap-std = "3"
 cap-fs-ext = "3"
 cap-tempfile = "3"
+socket2 = "0.6"
+tempfile = "3"
