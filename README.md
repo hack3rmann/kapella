@@ -4,37 +4,21 @@ Kapella runs a Bash command on each file in a dataset and collects the outputs. 
 
 ## Quick start
 
-On a Linux machine with Rust and Bash, open three terminals in the repository root. In the first, build the binaries and start the coordinator.
+Kapella uses mutual TLS between the coordinator and each worker. For a new cluster, follow the [coordinator and CA setup](deploy/README.md). To connect a workstation to the existing cluster, follow [Добавление воркера на новую машину](deploy/README.md#добавление-воркера-на-новую-машину).
+
+Once the worker appears in `kapella status`, run the installed text example on the coordinator from an operator account:
 
 ```bash
-cargo build --release --locked -p kapellmeister -p musikant -p kapella
-./target/release/kapellmeister
+kapella start /srv/kapella/jobs/mvp-text-based
+kapella status
 ```
 
-In the second, connect a worker.
+On a fresh database the ten inputs produce ten completed items. For example, compare the first input and output on the coordinator:
 
 ```bash
-./target/release/musikant --master 127.0.0.1:4700
+cd /srv/kapella/jobs/mvp-text-based
+cmp data/a.txt results/a/output.txt
 ```
-
-For a LAN run, run `musikant` on each compute node with the coordinator's IP address. Use a trusted network. The current TCP connection is unencrypted and unauthenticated.
-
-In the third terminal, use the same Unix account as the coordinator to submit the [text example](docs/examples/mvp-text-based). Pass the directory containing `Kapella.toml` to `kapella start`.
-
-```bash
-job_dir=$(mktemp -d)
-cp -r docs/examples/mvp-text-based/{Kapella.toml,setup.bash,data} "$job_dir/"
-./target/release/kapella start "$job_dir"
-./target/release/kapella status
-```
-
-Run `status` again to check progress. On a fresh database, a successful run ends with `done` at 10 and `failed` at 0. Results are stored under the job directory on the coordinator. Compare the first output with its input:
-
-```bash
-cmp "$job_dir/data/a.txt" "$job_dir/results/data/a.txt/output.txt"
-```
-
-A successful comparison prints nothing. Use Ctrl+C in the worker and coordinator terminals to stop them.
 
 ## Defining a job
 
@@ -55,10 +39,24 @@ outputs = ["count.txt"]
 
 For this example, `setup.bash` can contain just `:` (a Bash no-op). If your command needs extra tools, install them in that script. It runs in the worker's environment directory, which the job command can access through `$KAPELLA_ENV`. Each worker reuses the environment across items and rebuilds it when the setup script changes.
 
-Place a file such as `data/sample.txt` in the job directory and submit the directory with `kapella start /absolute/path/to/job`. Each matching file gets its own working directory on the worker. `$KAPELLA_ITEM` points to the local input, and `outputs` lists the files to return. For `data/sample.txt`, the coordinator saves the count to `results/data/sample.txt/count.txt` inside the job directory.
+Place a file such as `data/sample.txt` in the job directory and submit the directory with `kapella start /absolute/path/to/job`. Each matching file gets its own working directory on the worker. `$KAPELLA_ITEM` points to the local input, and `outputs` lists the files to return. For `data/sample.txt`, the coordinator saves the count to `results/sample/count.txt` inside the job directory.
 
 [Установка с mTLS и выделенными пользователями](deploy/README.md)
 
-Dataset patterns can also be absolute paths on the coordinator, both in `Kapella.toml` and with `kapella add`. For an input outside the job directory, results go under `results/absolute/`, followed by the full input path without its leading slash. The system service allows external inputs under `KAPELLA_DATASET_ROOT`.
+Dataset patterns can also be absolute paths on the coordinator, both in `Kapella.toml` and with `kapella add`. Result directories mirror paths below the literal directory prefix of each pattern, removing the last extension. For example, `/datasets/**/*.off` maps `/datasets/group/176.off` to `results/group/176/`. Two different inputs in one job must have distinct result directories. The system service allows external inputs under `KAPELLA_DATASET_ROOT`.
 
 [Пример задания inverse_CAD для STL и OBJ](docs/examples/inverse-cad/README.md)
+
+`kapella status` includes a sorted `workers` array with each known worker’s name, last IP and state (`idle`, `busy` or `offline`). Busy workers include `job_id`, `item_id`, the input `path` and `elapsed_secs` since assignment. Queue counts span all jobs.
+
+### Обновление окружения
+
+Опциональная Bash-команда `[env].rerun_if` проверяется на каждом воркере перед его первой моделью в каждом `kapella start`. Код 0 запускает setup, другой код завершения оставляет готовое окружение в работе. Для безусловного обновления раз за запуск задайте `rerun_if = "true"`. Обе команды выполняются в каталоге окружения с `KAPELLA_ENV` и переменными из `[env].variables`.
+
+`kapella env rebuild <env-id>` помечает ранее зарегистрированное окружение для пересборки. При следующем запуске с этим ID каждый участвующий воркер выполнит setup перед обработкой модели, в том числе после офлайн-периода. Текущий запуск и `kapella add` используют уже зафиксированные настройки. Условная и ручная пересборка сохраняют рабочую копию и каталог сборки. Изменение setup или файлов watch по-прежнему очищает старое окружение.
+
+Перед использованием этих возможностей обновите CLI, мастер и воркеры. [Пример с локальным Git и CMake](docs/examples/git-cmake/README.md)
+
+### Приостановка воркера
+
+На рабочем компьютере выполните `kapella worker suspend 12h`, на мастере — `kapella worker suspend 12h --worker worker-a`. Воркер освободит компьютер, а прерванная модель вернётся в очередь. Для досрочного возврата используйте `kapella worker resume` с тем же выбором узла. Срок паузы виден в `kapella status`. [Настройка прав и команды управления](deploy/README.md#управление-рабочим-компьютером)
