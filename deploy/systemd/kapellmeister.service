@@ -13,7 +13,9 @@ StateDirectoryMode=0700
 Environment=XDG_RUNTIME_DIR=/run XDG_DATA_HOME=/var/lib/kapellmeister KAPELLA_JOB_ROOT=/srv/kapella/jobs
 Environment=KAPELLA_DATASET_ROOT=/mnt/GraphicsData
 LoadCredential=tls.key:/etc/kapella/tls.key
-ExecStart=/usr/local/bin/kapellmeister --tls-ca /etc/kapella/ca.pem --tls-cert /etc/kapella/tls.pem --tls-key %d/tls.key
+ExecStart=/usr/local/bin/kapellmeister --tls-key %d/tls.key
+Restart=always
+RestartSec=5s
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

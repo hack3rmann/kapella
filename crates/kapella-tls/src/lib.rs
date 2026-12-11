@@ -10,9 +10,9 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(clap::Args, Debug)]
 pub struct Credentials {
-    #[arg(long)]
+    #[arg(long, default_value = "/etc/kapella/ca.pem")]
     tls_ca: PathBuf,
-    #[arg(long)]
+    #[arg(long, default_value = "/etc/kapella/tls.pem")]
     tls_cert: PathBuf,
     #[arg(long)]
     tls_key: PathBuf,
