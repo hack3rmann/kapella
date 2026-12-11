@@ -1,6 +1,5 @@
 use crate::store::{DemuxClient, StoreCmd, StoreReply};
 use cbor2::async_io::tokio::{read_value, write_value};
-use defer::defer;
 use display_error_chain::ErrorChainExt as _;
 use flume::Sender;
 use kapella_job_info::{IpcRequest, IpcResponse};
