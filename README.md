@@ -1,28 +1,30 @@
 # Kapella
 
-Kapella runs a Bash command on each file in a dataset and collects the outputs. The coordinator (`kapellmeister`) keeps the queue in SQLite. Workers (`musikant`) each fetch one input at a time, run the command, and send the declared output files back to the coordinator.
+Kapella распределяет обработку файлов между компьютерами в локальной сети. На мастере работает `kapellmeister`: он хранит очередь в SQLite, раздаёт файлы датасета и собирает результаты. Каждый воркер (`musikant`) получает по одному файлу, выполняет для него Bash-команду и возвращает объявленные в задании результаты. После перезапуска мастер восстанавливает очередь из базы.
 
-## Quick start
+## Установка и первый запуск
 
-Kapella uses mutual TLS between the coordinator and each worker. For a new cluster, follow the [coordinator and CA setup](deploy/README.md). To connect a workstation to the existing cluster, follow [Добавление воркера на новую машину](deploy/README.md#добавление-воркера-на-новую-машину).
+Мастер и воркеры проверяют сертификаты друг друга по mTLS. Для нового кластера начните с выпуска сертификатов и настройки службы мастера. [Развёртывание кластера](deploy/README.md)
 
-Once the worker appears in `kapella status`, run the installed text example on the coordinator from an operator account:
+Для подключения рабочего компьютера с Ubuntu 24.04 или 26.04 (amd64) установите пакет воркера командой `sudo apt install ./kapella-worker_*_amd64.deb`. Команда `kapella worker init` создаёт на воркере ключ и запрос на подпись. Получив сертификат от администратора, выполните `kapella worker activate`: она подключит воркер и включит автозапуск службы. [Сборка пакета и подключение воркера](deploy/README.md#добавление-воркера-на-новую-машину)
+
+На мастере выполните `kapella status` и убедитесь, что воркер появился в списке `workers` со статусом `idle`. Для пробного запуска разместите [текстовый пример](docs/examples/mvp-text-based) в каталоге заданий и дайте службе мастера право записи в его каталог `results`. Затем от имени оператора выполните:
 
 ```bash
 kapella start /srv/kapella/jobs/mvp-text-based
 kapella status
 ```
 
-On a fresh database the ten inputs produce ten completed items. For example, compare the first input and output on the coordinator:
+Пример копирует содержимое десяти входных файлов. На свежей базе после завершения в статусе будет `"done": 10` и `"failed": 0`. Чтобы проверить результат для первого файла, выполните на мастере:
 
 ```bash
 cd /srv/kapella/jobs/mvp-text-based
 cmp data/a.txt results/a/output.txt
 ```
 
-## Defining a job
+## Своё задание
 
-Create a directory on the coordinator with a `Kapella.toml` manifest, a setup script, and your inputs. This manifest counts the words in each text file:
+Создайте на мастере каталог с манифестом `Kapella.toml`. Следующее задание считает слова в каждом текстовом файле:
 
 ```toml
 id = "word-count"
@@ -37,26 +39,40 @@ command = 'wc -w < "$KAPELLA_ITEM" > count.txt'
 outputs = ["count.txt"]
 ```
 
-For this example, `setup.bash` can contain just `:` (a Bash no-op). If your command needs extra tools, install them in that script. It runs in the worker's environment directory, which the job command can access through `$KAPELLA_ENV`. Each worker reuses the environment across items and rebuilds it when the setup script changes.
+Рядом с манифестом создайте `setup.bash` с одной строкой `:` — для вызова `wc` дополнительная подготовка не нужна. Положите входной файл в `data/sample.txt`. Команде `start` передайте каталог задания целиком. Чтобы добавить файлы в текущий запуск, передайте команде `add` идентификатор задания и шаблон в кавычках:
 
-Place a file such as `data/sample.txt` in the job directory and submit the directory with `kapella start /absolute/path/to/job`. Each matching file gets its own working directory on the worker. `$KAPELLA_ITEM` points to the local input, and `outputs` lists the files to return. For `data/sample.txt`, the coordinator saves the count to `results/sample/count.txt` inside the job directory.
+```bash
+kapella start /srv/kapella/jobs/word-count
+kapella add word-count 'extra/*.txt'
+```
 
-[Установка с mTLS и выделенными пользователями](deploy/README.md)
+Для каждого файла воркер создаёт отдельный рабочий каталог. Переменная `KAPELLA_ITEM` содержит путь к локальной копии входного файла. Пути в `outputs` задаются относительно рабочего каталога. Для `data/sample.txt` мастер сохранит результат в `results/sample/count.txt` внутри каталога задания.
 
-Dataset patterns can also be absolute paths on the coordinator, both in `Kapella.toml` and with `kapella add`. Result directories mirror paths below the literal directory prefix of each pattern, removing the last extension. For example, `/datasets/**/*.off` maps `/datasets/group/176.off` to `results/group/176/`. Two different inputs in one job must have distinct result directories. The system service allows external inputs under `KAPELLA_DATASET_ROOT`.
+Шаблоны в `dataset` и `kapella add` могут быть относительными или абсолютными. Относительные пути отсчитываются от каталога задания на мастере. Для внешнего датасета в системной службе задайте его корневой каталог через `KAPELLA_DATASET_ROOT`. Например, при шаблоне `/datasets/**/*.off` результаты для `/datasets/group/176.off` попадут в `results/group/176/`. Мастер сохраняет часть пути после каталога перед первым шаблонным символом и убирает последнее расширение файла. У разных входных файлов одного задания должны получаться разные каталоги результатов. [Пример задания inverse_CAD](docs/examples/inverse-cad/README.md)
 
-[Пример задания inverse_CAD для STL и OBJ](docs/examples/inverse-cad/README.md)
+## Окружение воркера
 
-`kapella status` includes a sorted `workers` array with each known worker’s name, last IP and state (`idle`, `busy` or `offline`). Busy workers include `job_id`, `item_id`, the input `path` and `elapsed_secs` since assignment. Queue counts span all jobs.
+При первом использовании окружения воркер выполняет скрипт из `[env].setup` в каталоге этого окружения. Скрипт может клонировать репозиторий и собирать программы. Из команды задания каталог доступен через `$KAPELLA_ENV`. Воркер использует готовое окружение для следующих файлов.
 
-### Обновление окружения
+| Когда нужен новый запуск скрипта | Как настроить |
+| --- | --- |
+| Изменился скрипт подготовки или файл, от которого зависит сборка | Скрипт уже входит в контрольную сумму. Остальные файлы перечислите в `[env].watch`. При изменении суммы воркер создаст окружение заново. |
+| Нужно проверить обновления перед первым файлом каждого запуска задания | Задайте Bash-команду в `[env].rerun_if`. Код выхода 0 запускает скрипт подготовки в существующем окружении, ненулевой код сохраняет готовую сборку. Для безусловного запуска укажите `rerun_if = "true"`. |
+| Оператор хочет запросить пересборку | На мастере выполните `kapella env rebuild text-tools`. При следующем `kapella start` с этим окружением каждый участвующий воркер выполнит скрипт перед своим первым файлом. |
 
-Опциональная Bash-команда `[env].rerun_if` проверяется на каждом воркере перед его первой моделью в каждом `kapella start`. Код 0 запускает setup, другой код завершения оставляет готовое окружение в работе. Для безусловного обновления раз за запуск задайте `rerun_if = "true"`. Обе команды выполняются в каталоге окружения с `KAPELLA_ENV` и переменными из `[env].variables`.
+И проверка `rerun_if`, и скрипт подготовки получают `KAPELLA_ENV` и переменные из `[env].variables`. Условная и запрошенная вручную пересборка сохраняет рабочую копию репозитория и каталог сборки. Команда `kapella add` использует настройки текущего запуска. [Пример обновления и сборки с Git и CMake](docs/examples/git-cmake/README.md)
 
-`kapella env rebuild <env-id>` помечает ранее зарегистрированное окружение для пересборки. При следующем запуске с этим ID каждый участвующий воркер выполнит setup перед обработкой модели, в том числе после офлайн-периода. Текущий запуск и `kapella add` используют уже зафиксированные настройки. Условная и ручная пересборка сохраняют рабочую копию и каталог сборки. Изменение setup или файлов watch по-прежнему очищает старое окружение.
+## Статус и приостановка воркера
 
-Перед использованием этих возможностей обновите CLI, мастер и воркеры. [Пример с локальным Git и CMake](docs/examples/git-cmake/README.md)
+На мастере `kapella status` выводит JSON. Поле `active_job` указывает текущее задание. Счётчики `pending`, `leased`, `done` и `failed` охватывают все задания в базе. Массив `workers` содержит имя, последний известный IP-адрес и состояние каждого воркера:
 
-### Приостановка воркера
+| Состояние | Значение |
+| --- | --- |
+| `idle` | Воркер подключён и ждёт работу. |
+| `busy` | Воркер обрабатывает файл. Поля `job_id`, `item_id`, `path` и `elapsed_secs` показывают задание, элемент датасета, входной путь и время с момента выдачи в секундах. |
+| `suspended` | Воркер на паузе до времени в `suspended_until`. |
+| `offline` | Связь с воркером отсутствует. |
 
-На рабочем компьютере выполните `kapella worker suspend 12h`, на мастере — `kapella worker suspend 12h --worker worker-a`. Воркер освободит компьютер, а прерванная модель вернётся в очередь. Для досрочного возврата используйте `kapella worker resume` с тем же выбором узла. Срок паузы виден в `kapella status`. [Настройка прав и команды управления](deploy/README.md#управление-рабочим-компьютером)
+Чтобы освободить рабочий компьютер, выполните на нём `kapella worker suspend 12h`. Воркер прервёт текущую задачу, мастер вернёт её в очередь. Без аргумента пауза длится 12 часов. Команда `kapella worker resume` снимает её досрочно.
+
+Эти же команды можно выполнить на мастере, указав имя из `kapella status`, например `kapella worker suspend 1h30m --worker worker-a` или `kapella worker resume --worker worker-a`. [Права оператора и управление воркером](deploy/README.md#управление-рабочим-компьютером)
