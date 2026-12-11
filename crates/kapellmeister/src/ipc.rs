@@ -5,7 +5,7 @@ use display_error_chain::ErrorChainExt as _;
 use flume::Sender;
 use kapella_job_info::{IpcRequest, IpcResponse};
 use kapella_runtime_dir::runtime_dir;
-use std::io::ErrorKind;
+use std::{io::ErrorKind, mem::DropGuard};
 use tokio::{
     fs, io,
     net::{UnixListener, UnixStream},
@@ -38,7 +38,7 @@ pub async fn listen(
 
     info!(path = %sock_path.display(), "listening on ipc socket");
 
-    defer!({
+    let _remove_sock = DropGuard::new(sock_path, |sock_path| {
         info!(path = %sock_path.display(), "removing socket file");
 
         if let Err(error) = std::fs::remove_file(&sock_path) {
