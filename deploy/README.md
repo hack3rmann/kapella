@@ -1,95 +1,47 @@
-# Запуск кластера с mTLS
+# Развёртывание Kapella с SSH
 
-Используется один частный CA кластера. Воркеры принимают задания только после проверки серверного сертификата для IP из `--master`. Мастер допускает клиентские сертификаты от этого CA. Сертификат воркера даёт доступ к данным назначенных ему задач. Выпускайте отдельный ключ на каждом узле и используйте CA только для Kapella.
+Мастер и воркеры используют встроенный в Kapella транспорт на базе `russh`. Разрешите входящие подключения к TCP-порту 4700 на мастере. Источником доверия служат публичные ключи, которыми администраторы обмениваются по доверенному каналу. Имена в реестре мастера отображаются в `kapella status`.
 
-Для подключения машины к уже работающему кластеру откройте [инструкцию по добавлению воркера](#добавление-воркера-на-новую-машину).
+## Мастер
 
-## Выпуск
-
-На машине администратора создайте CA один раз. OpenSSL запросит пароль для его ключа.
-
-```sh
-umask 077
-openssl req -x509 -newkey rsa:3072 -sha256 -days 3650 -keyout ca.key -out ca.pem \
-  -subj '/CN=Kapella CA' -addext basicConstraints=critical,CA:TRUE \
-  -addext keyUsage=critical,keyCertSign,cRLSign
-```
-
-На каждом сервере в закрытом каталоге создайте свой ключ и запрос. Передайте администратору только CSR, именованный по узлу.
-
-```sh
-umask 077
-openssl req -new -newkey rsa:3072 -nodes -keyout tls.key -out node.csr -subj "/CN=$(hostname)"
-```
-
-На машине CA проверьте происхождение CSR и подпишите его. Для мастера:
-
-```sh
-printf 'IP мастера: '
-read -r master_ip
-cat > node.ext <<EXT
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature
-extendedKeyUsage=serverAuth
-subjectAltName=IP:${master_ip:?}
-EXT
-openssl x509 -req -in node.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
-  -sha256 -days 90 -extfile node.ext -out tls.pem
-```
-
-Для каждого воркера повторите подписание его собственного CSR со следующим node.ext:
-
-```ini
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature
-extendedKeyUsage=clientAuth
-```
-
-Верните на соответствующий узел подписанный tls.pem и публичный ca.pem. Проверьте отпечаток CA по доверенному каналу. Установите их в /etc/kapella с режимом 0644 и локальный tls.key с владельцем root и режимом 0600. Systemd передаёт ключ транспортному процессу через LoadCredential. Ключ CA хранится у администратора. Для ротации выпустите новую пару для узла, замените файлы и перезапустите соответствующую службу после завершения активных задач. При смене CA сначала разверните bundle со старым и новым CA, после смены сертификатов удалите старый CA из bundle и перезапустите службы.
-
-## Службы
-
-По умолчанию `kapellmeister` читает сертификат CA из `/etc/kapella/ca.pem` и сертификат узла из `/etc/kapella/tls.pem`. Для других путей используйте `--tls-ca` и `--tls-cert`. Путь к закрытому ключу задаётся через `--tls-key`. При запуске службы systemd читает исходный ключ по директиве `LoadCredential=tls.key:/etc/kapella/tls.key` и подставляет в `%d/tls.key` путь к доступной службе копии. Эта копия существует на время работы службы.
-
-Команды установки выполняет администратор на согласованных узлах. Сборка для Linux: `cargo build --release --locked`. Обновляйте обе стороны транспорта в одно окно обслуживания.
+Соберите `cargo build --locked --release` на совместимом Linux. Начните настройку командой `sudo /путь/к/kapella master init > master.pub`. Она создаёт ключ Ed25519 в `/etc/kapella/host.key` и каталог реестра. Повторный запуск выводит тот же публичный ключ. Закрытый ключ хранится с режимом 0600 под root и передаётся службе через systemd LoadCredential. Публичный файл master.pub нужен каждому воркеру. Проверьте права: каталоги /etc/kapella и /etc/kapella/workers принадлежат root, а пользователь kapellmeister может читать реестр и проходить через оба каталога (обычно режим 0755).
 
 * **Мастер.** Установите kapella и kapellmeister в /usr/local/bin, sysusers.d/kapellmeister.conf в /etc/sysusers.d и systemd/kapellmeister.service в /etc/systemd/system. Выполните `systemd-sysusers /etc/sysusers.d/kapellmeister.conf`. Создайте /srv/kapella/jobs с владельцем root:kapella-operators и режимом 0750. Размещайте там каталоги заданий. Для абсолютных путей датасета unit задаёт `KAPELLA_DATASET_ROOT=/mnt/GraphicsData`. Укажите корень ваших данных и дайте службе доступ на чтение. Дайте мастеру права чтения и обхода каталогов, а для каждого задания заранее создайте каталог results с правом записи для kapellmeister. Например, для установленного примера используйте `install -d -o kapellmeister -g kapella-operators -m 0750 /srv/kapella/jobs/mvp-text-based/results`. Добавьте доверенных операторов в kapella-operators. Новое членство применяется при следующем входе. После `systemctl daemon-reload` выполните `systemctl enable --now kapellmeister`.
-* **Оператор.** Запустите `kapella start /srv/kapella/jobs/mvp-text-based`, затем `kapella status`. CLI сначала подключается к личному сокету, а при его отсутствии — к /run/kapella/ipc.sock. Чтобы выбрать конкретный экземпляр, укажите `--socket PATH`. Архивы и команды идут через TLS. Локальный CLI использует групповые права Unix-сокета. Для диагностики используйте `journalctl -u kapellmeister` на мастере и `journalctl -u musikant -u 'kapella-runner@*'` на воркере.
+* **Оператор.** Запустите `kapella start /srv/kapella/jobs/mvp-text-based`, затем `kapella status`. CLI сначала подключается к личному сокету, а при его отсутствии — к /run/kapella/ipc.sock. Чтобы выбрать конкретный экземпляр, укажите `--socket PATH`. Архивы и команды идут по разным каналам одного SSH-соединения. Локальный CLI использует групповые права Unix-сокета. Для диагностики используйте `journalctl -u kapellmeister` на мастере и `journalctl -u musikant -u 'kapella-runner@*'` на воркере.
 
 ## Добавление воркера на новую машину
 
-В примере новый компьютер называется `worker-a`. Подставьте имя своего узла и запросите у администратора IP мастера. Оно должно быть уникальным в кластере: мастер берёт его из поля CN сертификата и использует в `kapella status` и `kapella worker … --worker`. Воркер сам открывает исходящее TCP-соединение к мастеру. После проверки сертификата мастер регистрирует его автоматически.
-
-### Ubuntu 24.04 и 26.04, amd64
-
-Скопируйте на воркер пакет той же версии, что и мастер. Проверьте синхронизацию часов с помощью `timedatectl status`: при расхождении времени только что выданный сертификат может ещё не вступить в силу. Укажите адрес мастера вместе с портом и уникальное имя воркера. Имя попадёт в сертификат и будет видно в `kapella status`.
+На Ubuntu 24.04 или 26.04 amd64 установите пакет версии, совместимой с мастером. На новом воркере:
 
 ```bash
-sudo apt install ./kapella-worker_*_amd64.deb
-read -rp 'IP мастера с портом: ' MASTER_ADDR
-read -rp 'Имя воркера: ' WORKER_NAME
-sudo kapella worker init --master "$MASTER_ADDR" --name "$WORKER_NAME" > worker.csr
+sudo apt install ./kapella-worker_0.1.0-2_amd64.deb
+read -rp 'Адрес мастера (IP:порт): ' MASTER_ADDR
+sudo kapella worker init --master "$MASTER_ADDR" > worker.pub
 ```
 
-Отправьте администратору CA файл `worker.csr`. Ключ остаётся на воркере в `/etc/kapella/tls.key`. При повторном `init` с теми же параметрами используется тот же ключ. Администратор проверяет CN и подписывает запрос с `clientAuth` по инструкции в разделе «Выпуск».
-
-Получите `worker.pem` и `ca.pem`. Сверьте SHA-256 отпечаток CA с администратором по доверенному каналу. Для заданий inverse-CAD настройте доступ к репозиторию по шагу 3 **до активации**.
+Отправьте только `worker.pub` администратору мастера. Для каждого компьютера генерируется свой ключ. На мастере:
 
 ```bash
-openssl x509 -in ca.pem -noout -fingerprint -sha256
-sudo kapella worker activate --cert worker.pem --ca ca.pem
+read -rp 'Имя воркера: ' WORKER_NAME
+sudo kapella worker authorize --name "$WORKER_NAME" --key worker.pub
+```
+
+Воркер получает имя из реестра. Повторная регистрация той же пары допустима. Передайте на воркер `master.pub` по доверенному каналу, настройте зависимости задания (для inverse-CAD см. ниже), затем выполните:
+
+```bash
+sudo kapella worker activate --host-key master.pub
 systemctl is-active musikant.service kapella-runner.socket
 ```
 
-Теперь воркер запускается при загрузке. На мастере проверьте его имя в `kapella status`. Для управления паузой с рабочего стола добавьте пользователя в группу командой `sudo usermod -aG kapella-operators "$(id -un)"`. После следующего входа ему доступны `kapella worker suspend 12h` и `kapella worker resume`.
+Для локальной паузы добавьте доверенного пользователя в группу: `sudo usermod -aG kapella-operators "$(id -un)"`. Новое членство применяется при следующем входе.
 
-**Сборка пакета.** На Ubuntu 24.04 amd64 установите Rust версии из `workspace.package.rust-version` и инструменты сборки (`sudo apt install build-essential dpkg-dev python3 cmake pkg-config`). Из корня репозитория запустите `./scripts/build-worker-deb`. Готовый файл появится в `target/debian/`. Для повторного выпуска той же версии увеличьте `DEBIAN_REVISION` (по умолчанию 1). Для обновления установите новый файл через `apt install` и перезапустите `musikant.service` в окне обслуживания. Пакет сохраняет ключи, настройки и состояние.
+**Сборка пакета.** На Ubuntu 24.04 amd64 установите Rust версии из `workspace.package.rust-version` и инструменты сборки (`sudo apt install build-essential dpkg-dev python3 cmake pkg-config`). Из корня репозитория запустите `./scripts/build-worker-deb`. Готовый файл появится в `target/debian/`. Для повторного выпуска той же версии увеличьте `DEBIAN_REVISION` (по умолчанию 2). Для обновления установите новый файл через `apt install` и перезапустите `musikant.service` в окне обслуживания. Пакет сохраняет ключи, настройки и состояние.
 
-**Переход с ручной установки.** Дождитесь свободного воркера. Сохраните локальные настройки и проверьте `systemctl cat musikant.service`. Остановите `musikant.service` и `kapella-runner.socket`, установите пакет. Перенесите в резервный каталог старые копии четырёх юнитов из `/etc/systemd/system`, бинарники `kapella` и `musikant` из `/usr/local/bin` и копии правил sysusers, tmpfiles и polkit из шага 1. Перенесите нужные локальные изменения в systemd drop-in. Сохраните `/etc/kapella` и каталоги состояния служб. Выполните `sudo systemctl daemon-reload` и `sudo systemctl reenable --now musikant.service`. Проверьте `systemctl show -p FragmentPath musikant.service`, `command -v kapella` и регистрацию на мастере. Действующие сертификаты можно использовать до их плановой ротации.
+**Переход с ручной установки.** Дождитесь свободного воркера. Сохраните локальные настройки и проверьте `systemctl cat musikant.service`. Остановите `musikant.service` и `kapella-runner.socket`, установите пакет. Перенесите в резервный каталог старые копии четырёх юнитов из `/etc/systemd/system`, бинарники `kapella` и `musikant` из `/usr/local/bin` и копии правил sysusers, tmpfiles и polkit из раздела ручной установки. Перенесите нужные локальные изменения в systemd drop-in. Сохраните `/etc/kapella` и каталоги состояния служб. Выполните `sudo systemctl daemon-reload` и `sudo systemctl reenable --now musikant.service`. Проверьте `systemctl show -p FragmentPath musikant.service`, `command -v kapella` и регистрацию на мастере.
 
-### 1. Ручная установка программ и служб на воркере
+### Ручная установка программ и служб на воркере
 
-Понадобятся Linux с systemd и polkit, Bash, OpenSSL, доступ к мастеру по TCP 4700 и синхронизированные часы. На машине сборки из корня **той же версии Kapella, что и на мастере**, выполните `cargo build --release --locked -p kapella -p musikant` для архитектуры и версии Linux воркера. Перенесите на воркер `target/release/{kapella,musikant}` и каталог `deploy/`, сохранив структуру. Команды ниже выполняются на воркере из каталога с этими файлами.
+Понадобятся Linux с systemd и polkit, Bash, доступ к мастеру по TCP 4700 и синхронизированные часы. На машине сборки из корня **той же версии Kapella, что и на мастере**, выполните `cargo build --release --locked -p kapella -p musikant` для архитектуры и версии Linux воркера. Перенесите на воркер `target/release/{kapella,musikant}` и каталог `deploy/`, сохранив структуру. Команды ниже выполняются на воркере из каталога с этими файлами.
 
 ```bash
 sudo install -m 0755 target/release/{kapella,musikant} /usr/local/bin/
@@ -102,54 +54,14 @@ sudo install -D -m 0644 deploy/polkit-1/rules.d/60-kapella-runner.rules \
 sudo install -m 0644 deploy/systemd/{musikant.service,kapella-runner.socket,kapella-runner@.service,kapella-work.slice} /etc/systemd/system/
 sudo systemctl daemon-reload
 
-sudo install -d -m 0755 /etc/kapella
-printf 'IP мастера: '
-read -r master_ip
-printf 'KAPELLA_MASTER=%s:4700\n' "${master_ip:?}" | sudo tee /etc/kapella/musikant.env >/dev/null
+
 ```
 
-`musikant` поддерживает связь с мастером, а `kapella-job` выполняет setup и задания. Чтобы владелец рабочего компьютера мог ставить его на паузу без sudo, добавьте его локальную учётную запись в группу операторов. В сеансе этого пользователя выполните `sudo usermod -aG kapella-operators "$(id -un)"`. Новые права действуют со следующего входа.
+Затем выполните регистрацию по инструкции выше.
 
-### 2. Выпустите клиентский сертификат Kapella
+### Для inverse-CAD настройте чтение gml_private
 
-**На новом воркере** создайте закрытый ключ и запрос на подпись (CSR). Команда сохраняет ключ под root с закрытыми правами и останавливается, если в этом месте уже есть ключ.
-
-```bash
-node=worker-a
-sudo sh -ec 'umask 077; test ! -e /etc/kapella/tls.key
-    exec openssl req -new -newkey rsa:3072 -nodes -keyout /etc/kapella/tls.key -subj "/CN=$1"' \
-    sh "$node" > "$node.csr"
-```
-
-**На машине администратора CA** получите от владельца воркера файл `worker-a.csr`. В каталоге с действующими `ca.pem` и `ca.key` проверьте подпись запроса и его CN. Убедитесь, что имя принадлежит этому узлу, затем подпишите запрос для роли клиента.
-
-```bash
-node=worker-a
-openssl req -in "$node.csr" -noout -verify -subject
-openssl x509 -req -in "$node.csr" -CA ca.pem -CAkey ca.key -CAcreateserial \
-    -sha256 -days 90 -extfile /dev/stdin -out "$node.pem" <<'EXT'
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature
-extendedKeyUsage=clientAuth
-EXT
-openssl x509 -in ca.pem -noout -fingerprint -sha256
-```
-
-**Обратно на воркер** передайте `worker-a.pem` и публичный `ca.pem`. Сверьте SHA-256 отпечаток CA с администратором по доверенному каналу, затем проверьте и установите сертификаты.
-
-```bash
-node=worker-a
-openssl x509 -in ca.pem -noout -fingerprint -sha256
-openssl verify -purpose sslclient -CAfile ca.pem "$node.pem"
-sudo install -m 0644 ca.pem /etc/kapella/ca.pem
-sudo install -m 0644 "$node.pem" /etc/kapella/tls.pem
-```
-
-Исходный закрытый ключ остаётся в `/etc/kapella/tls.key` на воркере. При запуске systemd сам передаст его службе через `LoadCredential`.
-
-### 3. Для inverse-CAD настройте чтение gml_private
-
-Выполните этот шаг до подключения воркера к очереди inverse-CAD. Для заданий без приватного репозитория переходите к шагу 4. На Ubuntu инструменты для текущей CPU-сборки устанавливаются командой `sudo apt-get install git openssh-client ca-certificates cmake build-essential`.
+Выполните этот шаг до подключения воркера к очереди inverse-CAD. Для заданий без приватного репозитория переходите к активации. На Ubuntu инструменты для текущей CPU-сборки устанавливаются командой `sudo apt-get install git openssh-client ca-certificates cmake build-essential`.
 
 Создайте отдельный SSH-ключ GitHub от имени исполнителя заданий. Команды рассчитаны на новый узел; если пара уже существует, используйте её публичную часть.
 
@@ -173,7 +85,7 @@ sudo -u kapella-job -H env GIT_SSH_COMMAND='ssh -o HostKeyAlgorithms=ssh-ed25519
 
 При первой модели setup скачает исходники и подмодули, затем соберёт `icad_opt`. Поэтому воркеру также нужен исходящий HTTPS-доступ к публичным подмодулям.
 
-### 4. Включите автозапуск и проверьте регистрацию
+### Проверка службы
 
 **На воркере** запустите транспорт. Как только он подключится, мастер сможет выдать ему элемент активного задания.
 
@@ -189,8 +101,8 @@ systemctl is-active musikant.service kapella-runner.socket
 
 | Симптом | Что проверить |
 |---|---|
-| Служба активна, но узла нет в `workers` | Посмотрите `sudo journalctl -b -u musikant.service -n 50` на воркере и журнал `kapellmeister.service` на мастере. Проверьте адрес и порт, IP мастера в SAN его сертификата, общий CA, срок действия и `clientAuth` сертификата воркера. |
-| Узел подключился, но setup упал | На воркере посмотрите `sudo journalctl -b -u 'kapella-runner@*.service' -n 100`. При ошибке Git повторите проверку из шага 3 под `kapella-job`. |
+| Служба активна, но узла нет в `workers` | Посмотрите `sudo journalctl -b -u musikant.service -n 50` на воркере и журнал `kapellmeister.service` на мастере. Проверьте адрес, порт 4700, закреплённый ключ мастера и запись воркера в /etc/kapella/workers. |
+| Узел подключился, но setup упал | На воркере посмотрите `sudo journalctl -b -u 'kapella-runner@*.service' -n 100`. При ошибке Git повторите проверку из раздела про inverse-CAD под `kapella-job`. |
 | Локальный `suspend` сообщает об отказе в доступе | В новом сеансе оператора проверьте `id -Gn` и `ls -l /run/kapella-worker/worker.sock`. Сокет должен принадлежать `musikant:kapella-operators` и иметь режим `0660`. |
 
 ### Управление рабочим компьютером
@@ -198,3 +110,15 @@ systemctl is-active musikant.service kapella-runner.socket
 На рабочем компьютере команда `kapella worker suspend 12h` останавливает runner и возвращает его модель в очередь. Без аргумента пауза длится 12 часов. Доступны составные длительности, например `1h30m`. Чтобы вернуться раньше, выполните `kapella worker resume`.
 
 На мастере добавьте `--worker worker-a` к любой из этих команд. Имя узла и срок подтверждённой паузы доступны в `kapella status`. Ответ `confirmed` означает, что воркер применил команду. Ответ `queued` означает, что она сохранена и ожидает подтверждения. Более поздняя локальная или удалённая команда заменяет предыдущую. Для согласования команд при обрыве связи часы мастера и рабочих компьютеров должны быть синхронизированы.
+
+## Отзыв и замена ключей
+
+Для отзыва перенесите файл `/etc/kapella/workers/<имя>.pub` из реестра в закрытый каталог администратора. Новые соединения проверяются по актуальному реестру. Чтобы закрыть уже открытое соединение, перезапустите мастер; это разорвёт соединения всех воркеров и вернёт незавершённые элементы в очередь. При плановой ротации дождитесь пустой очереди.
+
+Для замены ключа воркера остановите его службу, переместите старый `/etc/kapella/worker.key` в резервный каталог root, повторите init, отзовите старую регистрацию, зарегистрируйте новый ключ и запустите службу. Для замены ключа мастера остановите службы, сохраните старый host.key и сгенерируйте новый через master init. На воркерах переместите прежний master.pub в резервный каталог, сверьте новый ключ по доверенному каналу и повторите activate после запуска мастера.
+
+## Переход с mTLS и откат
+
+Дождитесь `pending=0` и `leased=0`, зафиксируйте состояния паузы. Остановите мастер и транспортные службы. Сохраните бинарники, systemd-юниты с drop-in, /etc/kapella и согласованную копию SQLite после остановки. Резервные копии ключей храните с доступом только для root. Установите новые бинарники и юниты, выполните daemon-reload. Создайте ключ мастера, запустите мастер и зарегистрируйте воркеры под их прежними именами. Сохраняйте каталоги состояния служб, существующий датасет и ключи Git. Сначала проверьте отдельное небольшое задание на каждом воркере.
+
+Для отката остановите обновлённые службы, восстановите прежние бинарники, конфигурацию и юниты, выполните daemon-reload и запустите службы. Формат базы очереди при смене транспорта сохраняется. Проверьте очередь, состояния воркеров и результаты на мастере.

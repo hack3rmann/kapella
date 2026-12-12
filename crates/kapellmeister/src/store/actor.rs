@@ -122,7 +122,7 @@ pub enum ItemResult {
     },
     Next {
         name: String,
-        binding: Option<(i64, [u8; 32])>,
+        binding: (i64, [u8; 32]),
         session: i64,
         reply: Sender<Option<LeasedWork>>,
     },
@@ -264,12 +264,11 @@ async fn handle_result(
             reply,
         } => {
             let valid = match (controls.get(&name), binding) {
-                (Some((control, key, seen)), Some((claim, cert))) => {
+                (Some((control, key, seen)), (claim, key_id)) => {
                     *control == claim
-                        && *key == cert
+                        && *key == key_id
                         && seen.elapsed() < std::time::Duration::from_secs(8)
                 }
-                (None, None) => true, // Existing transport during rolling upgrades.
                 _ => false,
             };
             if !valid {

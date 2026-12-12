@@ -33,8 +33,10 @@ use waywe_daemonize::Daemonize;
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
-    #[command(flatten)]
-    tls: kapella_tls::Credentials,
+    #[arg(long)]
+    host_key: PathBuf,
+    #[arg(long, default_value = "/etc/kapella/workers")]
+    workers_dir: PathBuf,
     #[arg(long, default_value_os_t = get_default_config_path())]
     pub config: PathBuf,
 
@@ -56,11 +58,11 @@ fn main() {
 async fn start() {
     let args = Args::parse();
 
-    let tls = args
-        .tls
-        .server()
+    let key = tokio::fs::read_to_string(args.host_key)
         .await
-        .unwrap_or_else(|e| panic!("TLS configuration: {}", e.chain()));
+        .unwrap_or_else(|e| panic!("read SSH host key: {}", e.chain()));
+    let key = russh::keys::decode_secret_key(&key, None)
+        .unwrap_or_else(|e| panic!("decode SSH host key: {}", e.chain()));
     let mut store = Store::open(&args.store).await.unwrap_or_else(|error| {
         panic!(
             "failed to open store {}: {}",
@@ -95,7 +97,14 @@ async fn start() {
         register_rx,
         cancel.child_token(),
     ));
-    let main = tokio::spawn(listen(tls, cancel.clone(), cmd_tx, demux, result_tx));
+    let main = tokio::spawn(listen(
+        key,
+        args.workers_dir,
+        cancel.clone(),
+        cmd_tx,
+        demux,
+        result_tx,
+    ));
 
     if let Err(error) = wait_main(cancel, main).await {
         error!(error = %error.chain(), "main task failed");
@@ -106,14 +115,15 @@ async fn start() {
 }
 
 async fn listen(
-    tls: kapella_tls::TlsAcceptor,
+    key: russh::keys::PrivateKey,
+    workers_dir: PathBuf,
     cancel: CancellationToken,
     cmd_tx: flume::Sender<StoreCmd>,
     demux: DemuxClient,
     result_tx: flume::Sender<ItemResult>,
 ) -> io::Result<()> {
     try_join!(
-        music::listen(tls, cancel.child_token(), result_tx),
+        music::listen(key, workers_dir, cancel.child_token(), result_tx),
         ipc::listen(cancel.child_token(), cmd_tx, demux),
     )
     .map(|_| ())

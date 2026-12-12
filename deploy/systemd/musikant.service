@@ -12,8 +12,8 @@ StateDirectoryMode=0700
 Environment=XDG_DATA_HOME=/var/lib/musikant KAPELLA_WORKER_RUNTIME=/run/kapella-worker
 ReadWritePaths=/run/kapella-worker
 EnvironmentFile=/etc/kapella/musikant.env
-LoadCredential=tls.key:/etc/kapella/tls.key
-ExecStart=/usr/local/bin/musikant --master ${KAPELLA_MASTER} --tls-ca /etc/kapella/ca.pem --tls-cert /etc/kapella/tls.pem --tls-key %d/tls.key
+LoadCredential=worker.key:/etc/kapella/worker.key
+ExecStart=/usr/local/bin/musikant --master ${KAPELLA_MASTER} --worker-key %d/worker.key
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes

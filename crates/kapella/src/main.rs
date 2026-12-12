@@ -1,3 +1,4 @@
+mod enroll;
 use cbor2::async_io::tokio::{read_value, write_value};
 use clap::{Parser, Subcommand};
 use display_error_chain::ErrorChainExt as _;
@@ -6,7 +7,6 @@ use kapella_runtime_dir::runtime_dir;
 use std::{
     io,
     net::SocketAddr,
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
 };
 use tokio::net::UnixStream;
@@ -44,6 +44,12 @@ async fn main() {
         SYSTEM_SOCKET
     };
     let request = match args.command {
+        ArgCommand::Master {
+            command: MasterAction::Init,
+        } => {
+            enroll::master().unwrap_or_else(|e| panic!("{}", e.chain()));
+            return;
+        }
         ArgCommand::Start { job } => IpcRequest::StartJob {
             job_dir: std::path::absolute(job)
                 .unwrap_or_else(|e| panic!("job directory: {}", e.chain())),
@@ -53,27 +59,17 @@ async fn main() {
             command: EnvCommand::Rebuild { id },
         } => IpcRequest::RebuildEnv { id },
         ArgCommand::Worker { worker, action } => {
-            let mut enroll = std::process::Command::new("/bin/bash");
-            enroll.args(["-c", include_str!("worker-enroll.bash"), "kapella worker"]);
             let duration = match action {
-                WorkerAction::Init { master, name } => {
-                    assert!(
-                        worker.is_none() && args.socket.is_none(),
-                        "worker init runs locally"
-                    );
-                    let error = enroll.args(["init", &master.to_string(), &name]).exec();
-                    panic!("start worker init: {}", error.chain());
-                }
-                WorkerAction::Activate { cert, ca } => {
-                    assert!(
-                        worker.is_none() && args.socket.is_none(),
-                        "worker activate runs locally"
-                    );
-                    let error = enroll.arg("activate").arg(cert).arg(ca).exec();
-                    panic!("start worker activate: {}", error.chain());
-                }
                 WorkerAction::Suspend { duration } => Some(duration),
                 WorkerAction::Resume => None,
+                local => {
+                    assert!(
+                        worker.is_none() && args.socket.is_none(),
+                        "worker enrollment runs locally"
+                    );
+                    enroll::worker(local).unwrap_or_else(|e| panic!("{}", e.chain()));
+                    return;
+                }
             };
             kapella_job_info::WorkerDecision::new(duration, false)
                 .unwrap_or_else(|e| panic!("{}", e.chain()));
@@ -181,6 +177,10 @@ struct Args {
 #[derive(Subcommand, Debug)]
 #[command(version, about, long_about = None)]
 enum ArgCommand {
+    Master {
+        #[command(subcommand)]
+        command: MasterAction,
+    },
     /// Control the local worker, or target a named worker through the master
     Worker {
         #[arg(long, global = true)]
@@ -210,20 +210,28 @@ enum ArgCommand {
 }
 
 #[derive(Subcommand, Debug)]
+enum MasterAction {
+    Init,
+}
+
+#[derive(Subcommand, Debug)]
 enum WorkerAction {
-    /// Configure a local worker and print its certificate signing request
+    /// Configure a local worker and print its SSH public key
     Init {
         #[arg(long)]
         master: SocketAddr,
+    },
+    /// Register a worker public key on the master
+    Authorize {
+        #[arg(long)]
+        key: PathBuf,
         #[arg(long)]
         name: String,
     },
-    /// Install signed client credentials and enable the local worker service
+    /// Pin the master public key and enable the local worker service
     Activate {
         #[arg(long)]
-        cert: PathBuf,
-        #[arg(long)]
-        ca: PathBuf,
+        host_key: PathBuf,
     },
     Suspend {
         #[arg(default_value = "12h", value_parser = humantime::parse_duration)]

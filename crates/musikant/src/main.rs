@@ -50,8 +50,10 @@ enum WorkerError {
 #[command(version, about = "Kapella worker")]
 #[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
 struct Args {
-    #[command(flatten)]
-    tls: Option<kapella_tls::Credentials>,
+    #[arg(long)]
+    worker_key: Option<PathBuf>,
+    #[arg(long, default_value = "/etc/kapella/master.pub")]
+    host_key: PathBuf,
     #[command(subcommand)]
     role: Option<Role>,
     #[arg(long, default_value = "/run/kapella-runner.sock")]
@@ -106,10 +108,10 @@ async fn main() {
                 .await;
                 return Ok(());
             }
-            let creds = args
-                .tls
-                .ok_or_else(|| io::Error::other("missing mTLS credentials"))?;
-            control::run(cancel, creds, args.master, args.runner_socket).await?;
+            let key = args
+                .worker_key
+                .ok_or_else(|| io::Error::other("missing --worker-key"))?;
+            control::run(cancel, key, args.host_key, args.master, args.runner_socket).await?;
             Ok::<_, io::Error>(())
         }
     });
