@@ -975,9 +975,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -992,7 +989,6 @@ dependencies = [
 name = "kapella-job-info"
 version = "0.1.0"
 dependencies = [
- "cbor2",
  "kapella-env",
  "serde",
  "tokio",

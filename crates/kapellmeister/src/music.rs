@@ -41,7 +41,13 @@ enum MusicError {
     #[error(transparent)]
     Join(#[from] JoinError),
     #[error(transparent)]
-    SendResult(#[from] flume::SendError<ItemResult>),
+    SendResult(Box<flume::SendError<ItemResult>>),
+}
+
+impl From<flume::SendError<ItemResult>> for MusicError {
+    fn from(error: flume::SendError<ItemResult>) -> Self {
+        Self::SendResult(Box::new(error))
+    }
 }
 
 pub async fn listen(

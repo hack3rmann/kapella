@@ -273,7 +273,7 @@ mod tests {
             system
         );
 
-        fs::set_permissions(&personal, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&personal, fs::Permissions::from_mode(0o000)).unwrap();
         // Privileged test processes can still connect to a mode-000 socket.
         if let Err(e) = UnixStream::connect(&personal).await {
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
