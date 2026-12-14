@@ -204,7 +204,7 @@ async fn run_job(
     output_archive: &Path,
     workdir: &Path,
 ) -> Result<KapellaJobResult, WorkerError> {
-    for name in [job.env.id.as_str(), &job.env.setup.name, &job.item_name] {
+    for name in [job.env.id.as_str(), &job.item_name] {
         if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
             return Err(io::Error::other("invalid job component").into());
         }
@@ -236,10 +236,6 @@ async fn run_job(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    for (key, value) in &job.env.variables {
-        command.env(key, value);
-    }
 
     let path = std::env::var("PATH").unwrap_or_default();
     command.env("PATH", format!("{}:{path}", env_dir.join("bin").display()));

@@ -6,7 +6,7 @@ use crate::{
 use cbor2::async_io::tokio::{read_value, write_value};
 use display_error_chain::ErrorChainExt as _;
 use flume::Sender;
-use kapella_env::{KapellaEnv, KapellaEnvId, KapellaEnvSetup};
+use kapella_env::{KapellaEnv, KapellaEnvId};
 use kapella_job_info::{
     BashCommand, KapellaJob, KapellaJobId, KapellaJobResult, stream_file_to, stream_to_file,
 };
@@ -378,11 +378,7 @@ async fn serve_worker(
             command: BashCommand(job.command.clone()),
             env: KapellaEnv {
                 id: KapellaEnvId::new(job.env_id.as_str()),
-                variables: job.env_vars.clone(),
-                setup: KapellaEnvSetup {
-                    name: job.env_setup_name.clone(),
-                    bash: job.env_setup.clone(),
-                },
+                setup: job.env_setup.clone(),
                 fingerprint: job.env_fingerprint.clone(),
                 run_token: job.run_token.clone(),
                 generation: job.env_generation,

@@ -2,8 +2,18 @@ id = "git-cmake-demo"
 
 [env]
 id = "mesh-tool"
-setup = "setup.bash"
-variables = { REPO_URL = "/tmp/kapella-demo-upstream" }
+setup = '''
+export REPO_URL=/tmp/kapella-demo-upstream
+set -euo pipefail
+
+if [[ -d src/.git ]]; then
+    git -C src pull --ff-only origin main
+else
+    git clone --branch main -- "$REPO_URL" src
+fi
+cmake -S src -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target model-tool
+'''
 rerun_if = '''
 git -C src fetch origin main || exit 0
 test "$(git -C src rev-parse HEAD)" != "$(git -C src rev-parse FETCH_HEAD)"

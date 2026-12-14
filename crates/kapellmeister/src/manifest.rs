@@ -1,10 +1,7 @@
 use crate::job_files::{invalid, job_dir as confined_dir, open_file, relative};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
@@ -25,12 +22,6 @@ pub enum ManifestError {
     NotADirectory { path: PathBuf },
     #[error("Kapella.toml not found in {}", path.display())]
     MissingManifest { path: PathBuf },
-    #[error("failed to read setup script {}", path.display())]
-    ReadSetup {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
     #[error("failed to read env watch file {}", path.display())]
     ReadWatch {
         path: PathBuf,
@@ -47,14 +38,13 @@ pub struct KapellaManifest {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvSection {
     pub id: String,
     pub setup: String,
     pub rerun_if: Option<String>,
     #[serde(default)]
     pub watch: Vec<String>,
-    #[serde(default)]
-    pub variables: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -70,8 +60,6 @@ pub struct LoadedManifest {
     pub manifest: KapellaManifest,
     pub toml_dir: PathBuf,
     pub toml_path: PathBuf,
-    pub setup_name: String,
-    pub setup_script: String,
     pub env_fingerprint: String,
     pub results_root: PathBuf,
 }
@@ -118,34 +106,8 @@ impl LoadedManifest {
         {
             return Err(invalid("invalid environment id or output path").into());
         }
-        let setup_path = resolve_job_path(&toml_dir, &manifest.env.setup);
-        let setup_name = setup_path
-            .file_name()
-            .ok_or_else(|| ManifestError::ReadSetup {
-                path: setup_path.clone(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "setup path has no file name",
-                ),
-            })?
-            .to_string_lossy()
-            .into_owned();
-        let mut setup_script = String::new();
-        fs::File::from_std(open_file(
-            &dir,
-            setup_path
-                .strip_prefix(&toml_dir)
-                .map_err(|_| invalid("setup outside job"))?,
-        )?)
-        .read_to_string(&mut setup_script)
-        .await
-        .map_err(|source| ManifestError::ReadSetup {
-            path: setup_path,
-            source,
-        })?;
-
         let env_fingerprint =
-            compute_env_fingerprint(&toml_dir, &setup_script, &manifest.env.watch).await?;
+            compute_env_fingerprint(&toml_dir, &manifest.env.setup, &manifest.env.watch).await?;
 
         let results_root = toml_dir.join("results");
 
@@ -153,8 +115,6 @@ impl LoadedManifest {
             manifest,
             toml_dir,
             toml_path,
-            setup_name,
-            setup_script,
             env_fingerprint,
             results_root,
         })
@@ -176,6 +136,8 @@ async fn compute_env_fingerprint(
     watch: &[String],
 ) -> Result<String, ManifestError> {
     let mut hasher = Sha256::new();
+    hasher.update(b"kapella-inline-setup-v1\0");
+    hasher.update((setup_script.len() as u64).to_be_bytes());
     hasher.update(setup_script.as_bytes());
 
     let mut watched: Vec<&str> = watch.iter().map(String::as_str).collect();
@@ -207,4 +169,45 @@ async fn compute_env_fingerprint(
     }
 
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn inline_setup_and_watched_contents_determine_fingerprint() -> Result<(), ManifestError>
+    {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("Kapella.toml");
+        let watched = root.path().join("version");
+        let manifest = r#"id = "test"
+[env]
+id = "test"
+setup = '''
+set -eu
+mkdir bin
+'''
+watch = ["version"]
+[job]
+command = "true"
+dataset = []
+"#;
+        fs::write(&watched, "first").await?;
+        fs::write(&file, manifest).await?;
+        let first = LoadedManifest::load(root.path()).await?;
+        assert_eq!(first.manifest.env.setup, "set -eu\nmkdir bin\n");
+        fs::write(&file, manifest.replace("mkdir bin", "mkdir lib")).await?;
+        let second = LoadedManifest::load(root.path()).await?;
+        assert_ne!(first.env_fingerprint, second.env_fingerprint);
+        fs::write(&watched, "second").await?;
+        let third = LoadedManifest::load(root.path()).await?;
+        assert_ne!(second.env_fingerprint, third.env_fingerprint);
+        fs::write(&file, manifest.replace("[env]", "[env]\nvariables = {}")).await?;
+        assert!(matches!(
+            LoadedManifest::load(root.path()).await,
+            Err(ManifestError::Toml(_))
+        ));
+        Ok(())
+    }
 }

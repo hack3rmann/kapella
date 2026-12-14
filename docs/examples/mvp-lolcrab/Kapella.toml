@@ -2,7 +2,16 @@ id = "mvp-lolcrab"
 
 [env]
 id = "lolcrab"
-setup = "build.bash"
+setup = '''
+set -euo pipefail
+
+if [[ ! -d src/.git ]]; then
+    rm -rf src
+    git clone --depth 1 https://github.com/mazznoer/lolcrab.git src
+fi
+
+cargo install --path src --root "$PWD" --locked --force
+'''
 
 [job]
 command = '"$KAPELLA_ENV/bin/lolcrab" --seed 1 "$KAPELLA_ITEM" > colored.txt'

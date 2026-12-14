@@ -11,6 +11,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error(
+        "unfinished legacy job: finish the queue with the previous version of Kapella before upgrading"
+    )]
+    UnfinishedLegacyJob,
     #[error(transparent)]
     Sqlite(#[from] sqlx::Error),
     #[error(transparent)]
@@ -108,11 +112,9 @@ pub struct NewJob {
     pub logical_id: String,
     pub command: String,
     pub env_id: String,
-    pub env_setup_name: String,
     pub env_setup: String,
     pub env_fingerprint: String,
     pub rerun_if: Option<String>,
-    pub env_vars: HashMap<String, String>,
     pub outputs: Vec<String>,
     pub toml_dir: PathBuf,
     pub results_root: PathBuf,
@@ -126,11 +128,9 @@ pub struct JobRecord {
     pub logical_id: String,
     pub command: String,
     pub env_id: String,
-    pub env_setup_name: String,
     pub env_setup: String,
     pub env_fingerprint: String,
     pub rerun_if: Option<String>,
-    pub env_vars: HashMap<String, String>,
     pub outputs: Vec<String>,
     pub toml_dir: PathBuf,
     pub results_root: PathBuf,
@@ -190,9 +190,37 @@ impl Store {
     }
 
     async fn migrate(&mut self) -> Result<()> {
-        sqlx::query("PRAGMA journal_mode = WAL;")
-            .execute(&mut self.conn)
+        let mut tx = self.conn.begin_with("BEGIN IMMEDIATE").await?;
+        let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
+            .fetch_all(&mut *tx)
             .await?;
+        let has = |name| columns.iter().any(|column| column == name);
+        if has("env_vars_json") || has("env_setup_name") {
+            let unfinished: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE status='active')
+                     OR EXISTS(SELECT 1 FROM items WHERE status IN ('leased','pending'))",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if unfinished {
+                return Err(StoreError::UnfinishedLegacyJob);
+            }
+            if has("env_vars_json") {
+                sqlx::query("ALTER TABLE jobs DROP COLUMN env_vars_json")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if has("env_setup_name") {
+                sqlx::query("ALTER TABLE jobs DROP COLUMN env_setup_name")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        if !columns.is_empty() && !has("env_fingerprint") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN env_fingerprint TEXT NOT NULL DEFAULT ''")
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS jobs (
@@ -200,10 +228,8 @@ impl Store {
                 logical_id TEXT NOT NULL,
                 command TEXT NOT NULL,
                 env_id TEXT NOT NULL,
-                env_setup_name TEXT NOT NULL DEFAULT 'setup.bash',
                 env_setup TEXT NOT NULL,
                 env_fingerprint TEXT NOT NULL DEFAULT '',
-                env_vars_json TEXT NOT NULL,
                 outputs_json TEXT NOT NULL,
                 toml_dir TEXT NOT NULL,
                 results_root TEXT NOT NULL,
@@ -212,17 +238,8 @@ impl Store {
             );
             "#,
         )
-        .execute(&mut self.conn)
+        .execute(&mut *tx)
         .await?;
-        // Existing DBs: add columns if missing.
-        let _ = sqlx::query(
-            "ALTER TABLE jobs ADD COLUMN env_setup_name TEXT NOT NULL DEFAULT 'setup.bash'",
-        )
-        .execute(&mut self.conn)
-        .await;
-        let _ = sqlx::query("ALTER TABLE jobs ADD COLUMN env_fingerprint TEXT NOT NULL DEFAULT ''")
-            .execute(&mut self.conn)
-            .await;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS items (
@@ -240,32 +257,32 @@ impl Store {
             );
             "#,
         )
-        .execute(&mut self.conn)
+        .execute(&mut *tx)
         .await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS items_status_idx ON items(status);")
-            .execute(&mut self.conn)
+            .execute(&mut *tx)
             .await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS env_generations (env_id TEXT PRIMARY KEY, generation INTEGER NOT NULL)").execute(&mut self.conn).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS env_generations (env_id TEXT PRIMARY KEY, generation INTEGER NOT NULL)").execute(&mut *tx).await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS job_env_policy (
             job_id INTEGER PRIMARY KEY REFERENCES jobs(id), generation INTEGER NOT NULL,
             rerun_if TEXT, run_token TEXT NOT NULL
         )",
         )
-        .execute(&mut self.conn)
+        .execute(&mut *tx)
         .await?;
         let has_layout: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='result_layout')",
         )
-        .fetch_one(&mut self.conn)
+        .fetch_one(&mut *tx)
         .await?;
         if !has_layout {
             sqlx::query("ALTER TABLE jobs ADD COLUMN result_layout INTEGER NOT NULL DEFAULT 1")
-                .execute(&mut self.conn)
+                .execute(&mut *tx)
                 .await?;
         }
         sqlx::query("CREATE INDEX IF NOT EXISTS item_result_keys ON items(job_id, rel_path)")
-            .execute(&mut self.conn)
+            .execute(&mut *tx)
             .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS workers (
@@ -273,10 +290,14 @@ impl Store {
                 item_id INTEGER, started_at INTEGER
             )",
         )
-        .execute(&mut self.conn)
+        .execute(&mut *tx)
         .await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS worker_control(name TEXT PRIMARY KEY, desired TEXT NOT NULL, applied TEXT)")
-            .execute(&mut self.conn).await?;
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&mut self.conn)
+            .await?;
         Ok(())
     }
 
@@ -319,18 +340,16 @@ impl Store {
         let result = sqlx::query(
             r#"
             INSERT INTO jobs (
-                logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint,
-                env_vars_json, outputs_json, toml_dir, results_root, status, created_at, result_layout
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 2)
+                logical_id, command, env_id, env_setup, env_fingerprint,
+                outputs_json, toml_dir, results_root, status, created_at, result_layout
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 2)
             "#,
         )
         .bind(&job.logical_id)
         .bind(&job.command)
         .bind(&job.env_id)
-        .bind(&job.env_setup_name)
         .bind(&job.env_setup)
         .bind(&job.env_fingerprint)
-        .bind(serde_json::to_string(&job.env_vars)?)
         .bind(serde_json::to_string(&job.outputs)?)
         .bind(job.toml_dir.to_string_lossy().as_ref())
         .bind(job.results_root.to_string_lossy().as_ref())
@@ -349,7 +368,7 @@ impl Store {
 
     pub async fn active_job(&mut self) -> Result<Option<JobRecord>> {
         self.query_job(
-            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout, policy.rerun_if, policy.run_token, COALESCE(policy.generation,0) AS generation
+            "SELECT id, logical_id, command, env_id, env_setup, env_fingerprint, outputs_json, toml_dir, results_root, status, result_layout, policy.rerun_if, policy.run_token, COALESCE(policy.generation,0) AS generation
              FROM jobs LEFT JOIN job_env_policy policy ON policy.job_id=jobs.id WHERE status = ?1 ORDER BY id DESC LIMIT 1",
             &[JobStatus::Active.as_str()],
         )
@@ -361,7 +380,7 @@ impl Store {
         logical_id: &str,
     ) -> Result<Option<JobRecord>> {
         let row = sqlx::query(
-            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout, policy.rerun_if, policy.run_token, COALESCE(policy.generation,0) AS generation
+            "SELECT id, logical_id, command, env_id, env_setup, env_fingerprint, outputs_json, toml_dir, results_root, status, result_layout, policy.rerun_if, policy.run_token, COALESCE(policy.generation,0) AS generation
              FROM jobs LEFT JOIN job_env_policy policy ON policy.job_id=jobs.id WHERE status = ?1 AND logical_id = ?2 ORDER BY id DESC LIMIT 1",
         )
         .bind(JobStatus::Active.as_str())
@@ -383,7 +402,7 @@ impl Store {
 
     pub async fn job(&mut self, job_id: i64) -> Result<Option<JobRecord>> {
         let row = sqlx::query(
-            "SELECT id, logical_id, command, env_id, env_setup_name, env_setup, env_fingerprint, env_vars_json, outputs_json, toml_dir, results_root, status, result_layout, policy.rerun_if, policy.run_token, COALESCE(policy.generation,0) AS generation
+            "SELECT id, logical_id, command, env_id, env_setup, env_fingerprint, outputs_json, toml_dir, results_root, status, result_layout, policy.rerun_if, policy.run_token, COALESCE(policy.generation,0) AS generation
              FROM jobs LEFT JOIN job_env_policy policy ON policy.job_id=jobs.id WHERE id = ?1",
         )
         .bind(job_id)
@@ -746,7 +765,6 @@ impl Store {
 }
 
 fn job_from_row(row: &SqliteRow) -> Result<JobRecord> {
-    let env_vars_json: String = row.try_get("env_vars_json")?;
     let outputs_json: String = row.try_get("outputs_json")?;
     let status: String = row.try_get("status")?;
     Ok(JobRecord {
@@ -757,10 +775,8 @@ fn job_from_row(row: &SqliteRow) -> Result<JobRecord> {
         rerun_if: row.try_get("rerun_if")?,
         run_token: row.try_get("run_token")?,
         env_id: row.try_get("env_id")?,
-        env_setup_name: row.try_get("env_setup_name")?,
         env_setup: row.try_get("env_setup")?,
         env_fingerprint: row.try_get("env_fingerprint")?,
-        env_vars: serde_json::from_str(&env_vars_json)?,
         outputs: serde_json::from_str(&outputs_json)?,
         toml_dir: PathBuf::from(row.try_get::<String, _>("toml_dir")?),
         results_root: PathBuf::from(row.try_get::<String, _>("results_root")?),
@@ -794,11 +810,9 @@ mod tests {
             logical_id: "example".into(),
             command: "true".into(),
             env_id: "test".into(),
-            env_setup_name: "setup.bash".into(),
             env_setup: ":".into(),
             env_fingerprint: "test".into(),
             rerun_if: None,
-            env_vars: HashMap::new(),
             outputs: vec![],
             toml_dir: "/job".into(),
             results_root: "/job/results".into(),
@@ -814,6 +828,52 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
         )
+    }
+
+    #[tokio::test]
+    async fn migration_requires_drained_legacy_jobs_and_preserves_history() -> Result<()> {
+        let mut store = database().await?;
+        let old = store.create_job(&job(), [item("old.off")]).await?;
+        sqlx::query("ALTER TABLE jobs ADD COLUMN env_vars_json TEXT DEFAULT '{}'")
+            .execute(&mut store.conn)
+            .await?;
+        sqlx::query("ALTER TABLE jobs ADD COLUMN env_setup_name TEXT DEFAULT 'setup.bash'")
+            .execute(&mut store.conn)
+            .await?;
+        assert!(matches!(
+            store.migrate().await,
+            Err(StoreError::UnfinishedLegacyJob)
+        ));
+        let (_, legacy_item) = store.lease_next().await?.unwrap();
+        assert!(matches!(
+            store.migrate().await,
+            Err(StoreError::UnfinishedLegacyJob)
+        ));
+        let fields: (String, String) =
+            sqlx::query_as("SELECT env_setup_name, env_vars_json FROM jobs WHERE id=?")
+                .bind(old)
+                .fetch_one(&mut store.conn)
+                .await?;
+        assert_eq!(fields, ("setup.bash".into(), "{}".into()));
+        store
+            .complete_item(legacy_item.id, ItemStatus::Done, 0, "", None)
+            .await?;
+        store.migrate().await?;
+        let obsolete: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name IN ('env_vars_json', 'env_setup_name')")
+            .fetch_one(&mut store.conn).await?;
+        assert_eq!(obsolete, 0);
+        assert_eq!(store.status().await?.done, 1);
+
+        let mut new_job = job();
+        new_job.env_setup = "mkdir -p bin\nprintf ok > bin/ready".into();
+        store.create_job(&new_job, [item("new.off")]).await?;
+        let (_, leased) = store.lease_next().await?.unwrap();
+        store.migrate().await?;
+        assert_eq!(store.resume_leased().await?, 1);
+        let (resumed_job, resumed_item) = store.lease_next().await?.unwrap();
+        assert_eq!(resumed_item.id, leased.id);
+        assert_eq!(resumed_job.env_setup, new_job.env_setup);
+        Ok(())
     }
 
     #[tokio::test]

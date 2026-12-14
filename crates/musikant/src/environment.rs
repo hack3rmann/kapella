@@ -33,11 +33,10 @@ impl Ready {
     }
 }
 
-fn bash(dir: &Path, env: &KapellaEnv) -> Command {
+fn bash(dir: &Path) -> Command {
     let mut command = Command::new("bash");
     command
         .current_dir(dir)
-        .envs(&env.variables)
         .env("KAPELLA_ENV", dir)
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -70,7 +69,7 @@ pub(super) async fn prepare(dir: &Path, env: &KapellaEnv) -> Result<File, Worker
         Some(state) if state.run_token == env.run_token => return Ok(lock),
         Some(_) => {
             if let Some(check) = &env.rerun_if {
-                let status = bash(dir, env).args(["-c", check]).status().await?;
+                let status = bash(dir).args(["-c", check]).status().await?;
                 match status.code() {
                     Some(0) => Some("rerun_if succeeded"),
                     Some(_) => None,
@@ -92,10 +91,8 @@ pub(super) async fn prepare(dir: &Path, env: &KapellaEnv) -> Result<File, Worker
                 fs::remove_file(&marker).await?;
             }
         }
-        let setup_path = dir.join(&env.setup.name);
-        fs::write(&setup_path, &env.setup.bash).await?;
-        let output = bash(dir, env)
-            .arg(&setup_path)
+        let output = bash(dir)
+            .args(["-c", &env.setup])
             .stdout(Stdio::inherit())
             .stderr(Stdio::piped())
             .spawn()?
@@ -142,18 +139,14 @@ async fn finish_reset(dir: &Path, resetting: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kapella_env::{KapellaEnvId, KapellaEnvSetup};
+    use kapella_env::KapellaEnvId;
     use tempfile::tempdir;
 
     fn environment() -> KapellaEnv {
         KapellaEnv {
             id: KapellaEnvId::new("example"),
-            variables: Default::default(),
             fingerprint: "hash".into(),
-            setup: KapellaEnvSetup {
-                name: "build.bash".into(),
-                bash: "echo setup >> builds; test ! -f fail".into(),
-            },
+            setup: "echo setup >> builds; test ! -f fail".into(),
             rerun_if: Some("echo check >> checks; test -f update".into()),
             run_token: Some("first".into()),
             generation: 0,

@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use smallstr::SmallString;
-use std::collections::HashMap;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct KapellaEnvId(SmallString<[u8; 16]>);
@@ -22,18 +21,9 @@ impl AsRef<str> for KapellaEnvId {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct KapellaEnvSetup {
-    /// Script file name on the worker (from Kapella.toml `setup = "..."`).
-    pub name: String,
-    /// Script body used to prepare the environment on a worker.
-    pub bash: String,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct KapellaEnv {
     pub id: KapellaEnvId,
-    pub variables: HashMap<String, String>,
-    pub setup: KapellaEnvSetup,
+    pub setup: String,
     /// SHA-256 hex of setup body (+ watched files). Worker rebuilds env on mismatch.
     pub fingerprint: String,
     #[serde(default)]
