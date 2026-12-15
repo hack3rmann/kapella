@@ -23,6 +23,12 @@ pub enum JobError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error("cannot write job results in {}", path.display())]
+    Results {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("an active job already exists; finish it or wait")]
     ActiveJobExists,
     #[error("no active job with id '{id}'")]
@@ -321,6 +327,18 @@ async fn handle_result(
     }
 }
 
+async fn check_outputs(job: &std::path::Path, outputs: &[String]) -> Result<(), JobError> {
+    if outputs.is_empty() {
+        return Ok(());
+    }
+    let path = job.join("results");
+    let job = job.to_owned();
+    tokio::task::spawn_blocking(move || crate::archive::check_results(&job))
+        .await
+        .map_err(io::Error::other)?
+        .map_err(|source| JobError::Results { path, source })
+}
+
 async fn start_job(
     store: &mut Store,
     job_dir: PathBuf,
@@ -335,6 +353,7 @@ async fn start_job(
         return Err(JobError::ActiveJobExists);
     }
 
+    check_outputs(&loaded.toml_dir, &loaded.manifest.job.outputs).await?;
     let dataset = map_dataset(
         Dataset::from_patterns(
             &loaded.toml_dir,
@@ -382,6 +401,7 @@ async fn add_patterns(
         .await?
         .ok_or_else(|| JobError::NoActiveJob { id: id.clone() })?;
 
+    check_outputs(&job.toml_dir, &job.outputs).await?;
     let dataset = map_dataset(
         Dataset::from_patterns(
             &job.toml_dir,
@@ -402,4 +422,59 @@ async fn add_patterns(
     .await?;
 
     Ok(format!("added {inserted} new items to job '{id}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    #[tokio::test]
+    async fn preflight_precedes_queue_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("job");
+        fs::create_dir(&dir).unwrap();
+        let manifest = "id='demo'\n[env]\nid='demo'\nsetup=':'\n[job]\ncommand=':'\ndataset=['a.txt']\noutputs=['out']";
+        fs::write(dir.join("Kapella.toml"), manifest).unwrap();
+        fs::write(dir.join("a.txt"), "").unwrap();
+        let results = dir.join("results");
+        let mut store = Store::open(&tmp.path().join("state.db")).await.unwrap();
+        symlink(tmp.path(), &results).unwrap();
+        assert!(matches!(
+            start_job(&mut store, dir.clone(), CancellationToken::new()).await,
+            Err(JobError::Results { .. })
+        ));
+        assert!(store.active_job().await.unwrap().is_none());
+        fs::remove_file(&results).unwrap();
+        start_job(&mut store, dir.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_dir(&results).unwrap().count(), 0);
+        fs::remove_dir(&results).unwrap();
+        fs::write(&results, "").unwrap();
+        fs::write(dir.join("b.txt"), "").unwrap();
+        assert!(matches!(
+            add_patterns(
+                &mut store,
+                "demo".into(),
+                vec!["b.txt".into()],
+                CancellationToken::new()
+            )
+            .await,
+            Err(JobError::Results { .. })
+        ));
+        assert_eq!(store.status().await.unwrap().pending, 1);
+        fs::remove_file(&results).unwrap();
+        fs::create_dir(&results).unwrap();
+        fs::set_permissions(&results, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::File::create(results.join("root-only")).is_err() {
+            assert!(check_outputs(&dir, &["out".into()]).await.is_err());
+        }
+        check_outputs(&dir, &[]).await.unwrap();
+        fs::set_permissions(&results, fs::Permissions::from_mode(0o755)).unwrap();
+        check_outputs(&dir, &["out".into()]).await.unwrap();
+    }
 }

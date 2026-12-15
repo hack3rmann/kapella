@@ -27,6 +27,14 @@ pub fn pack_file_to_tar_gz(root: &Path, source: &Path, archive_path: &Path) -> i
     Ok(fs::metadata(archive_path)?.len())
 }
 
+fn results_directory(job: &Path) -> io::Result<cap_std::fs::Dir> {
+    mkdirs(&job_dir(job)?, Path::new("results"))
+}
+
+pub fn check_results(job: &Path) -> io::Result<()> {
+    cap_tempfile::tempdir_in(&results_directory(job)?)?.close()
+}
+
 pub fn unpack_tar_gz(
     archive_path: &Path,
     job: &Path,
@@ -38,8 +46,7 @@ pub fn unpack_tar_gz(
     if !relative(item_key) {
         return Err(invalid("invalid result item path"));
     }
-    let job = job_dir(job)?;
-    let dest = mkdirs(&mkdirs(&job, Path::new("results"))?, item_key)?;
+    let dest = mkdirs(&results_directory(job)?, item_key)?;
     let staged = cap_tempfile::tempdir_in(&dest)?;
     let mut expected: HashSet<_> = outputs.iter().map(Path::new).collect();
     let mut archive = Archive::new(GzDecoder::new(File::open(archive_path)?));

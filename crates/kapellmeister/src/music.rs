@@ -427,6 +427,7 @@ async fn serve_worker(
         if result.id != header.id {
             return Err(io::Error::other("unexpected result id").into());
         }
+        let mut stderr = String::from_utf8_lossy(&result.stderr).into_owned();
         let mut result_dir = None;
         let mut final_status = if result.exit_code == 0 {
             ItemStatus::Done
@@ -448,14 +449,19 @@ async fn serve_worker(
                     })
                     .await;
 
-                    match unpack {
-                        Ok(Ok(_)) => result_dir = Some(dest),
-                        Ok(Err(error)) => {
-                            warn!(error = %error.chain(), "failed to unpack outputs");
-                            final_status = ItemStatus::Failed;
-                        }
+                    match unpack.map_err(io::Error::other).and_then(|result| result) {
+                        Ok(()) => result_dir = Some(dest),
                         Err(error) => {
-                            warn!(error = %error.chain(), "unpack task panicked");
+                            let message = format!(
+                                "failed to unpack outputs in {}: {}",
+                                dest.display(),
+                                error.chain()
+                            );
+                            warn!("{message}");
+                            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                                stderr.push('\n');
+                            }
+                            stderr.push_str(&message);
                             final_status = ItemStatus::Failed;
                         }
                     }
@@ -471,7 +477,6 @@ async fn serve_worker(
             final_status = ItemStatus::Failed;
         }
 
-        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
         result_tx
             .send_async(ItemResult::Complete {
                 session,
