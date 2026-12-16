@@ -21,10 +21,10 @@ sudo setfacl -m d:u::rwx,d:u:kapellmeister:rwx,d:g::r-x,d:m::rwx,d:o::--- /srv/k
 
 Инструкция подходит для рабочего компьютера с Ubuntu 24.04 или 26.04 (amd64). У администратора узнайте адрес мастера с портом (обычно 4700) и получите публичный ключ мастера `master.pub` по доверенному каналу.
 
-**На рабочем компьютере.** Скачайте [пакет воркера 0.1.0-5](https://github.com/hack3rmann/kapella/releases/download/v0.1.0-pre.5/kapella-worker_0.1.0-5_amd64.deb). Откройте терминал в каталоге со скачанным файлом и выполните:
+**На рабочем компьютере.** Скачайте [пакет воркера 0.1.0-6](https://github.com/hack3rmann/kapella/releases/download/v0.1.0-pre.6/kapella-worker_0.1.0-6_amd64.deb). Откройте терминал в каталоге со скачанным файлом и выполните:
 
 ```bash
-sudo apt install ./kapella-worker_0.1.0-5_amd64.deb
+sudo apt install ./kapella-worker_0.1.0-6_amd64.deb
 read -rp 'Адрес мастера (IP:порт): ' MASTER_ADDR
 sudo kapella worker init --master "$MASTER_ADDR" > worker.pub
 ```
@@ -52,7 +52,7 @@ systemctl is-active musikant.service kapella-runner.socket
 
 Чтобы освобождать компьютер для своей работы, выполните `sudo kapella worker suspend 12h`. Текущая задача вернётся в очередь. Через 12 часов компьютер возобновит работу автоматически, для досрочного возврата выполните `sudo kapella worker resume`. Чтобы управлять паузой без sudo, добавьте доверенного пользователя в группу командой `sudo usermod -aG kapella-operators "$(id -un)"` и войдите в систему заново.
 
-**Сборка пакета.** На Ubuntu 24.04 amd64 установите Rust версии из `workspace.package.rust-version` и инструменты сборки (`sudo apt install build-essential dpkg-dev python3 cmake pkg-config`). Из корня репозитория запустите `./scripts/build-worker-deb`. Готовый файл появится в `target/debian/`. Для повторного выпуска той же версии увеличьте `DEBIAN_REVISION` (по умолчанию 4). Для обновления установите новый файл через `apt install` и перезапустите `musikant.service` в окне обслуживания. Пакет сохраняет ключи, настройки и состояние.
+**Сборка пакета.** На Ubuntu 24.04 amd64 установите Rust версии из `workspace.package.rust-version` и инструменты сборки (`sudo apt install build-essential dpkg-dev python3 cmake pkg-config`). Из корня репозитория запустите `./scripts/build-worker-deb`. Готовый файл появится в `target/debian/`. Для повторного выпуска той же версии увеличьте `DEBIAN_REVISION` (по умолчанию 6). Для обновления установите новый файл через `apt install` и перезапустите `musikant.service` в окне обслуживания. Пакет сохраняет ключи, настройки и состояние.
 
 **Переход с ручной установки.** Дождитесь свободного воркера. Сохраните локальные настройки и проверьте `systemctl cat musikant.service`. Остановите `musikant.service` и `kapella-runner.socket`, установите пакет. Перенесите в резервный каталог старые копии четырёх юнитов из `/etc/systemd/system`, бинарники `kapella` и `musikant` из `/usr/local/bin` и копии правил sysusers, tmpfiles и polkit из раздела ручной установки. Перенесите нужные локальные изменения в systemd drop-in. Сохраните `/etc/kapella` и каталоги состояния служб. Выполните `sudo systemctl daemon-reload` и `sudo systemctl reenable --now musikant.service`. Проверьте `systemctl show -p FragmentPath musikant.service`, `command -v kapella` и регистрацию на мастере.
 

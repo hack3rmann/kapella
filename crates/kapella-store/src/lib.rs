@@ -47,11 +47,11 @@ pub enum StoreError {
     UnknownItemStatus(String),
     #[error("complete_item status must be done or failed")]
     InvalidCompleteStatus,
-    #[error("неизвестный запуск {0}")]
+    #[error("unknown run {0}")]
     UnknownRun(i64),
-    #[error("неизвестная задача {0}")]
+    #[error("unknown item {0}")]
     UnknownItem(i64),
-    #[error("задача {0} имеет статус {1}")]
+    #[error("item {0} has status {1}")]
     ItemNotFailed(i64, String),
 }
 
@@ -556,7 +556,8 @@ impl Store {
         sqlx::query(
             r#"
             UPDATE items
-            SET status = ?1, exit_code = ?2, stderr = ?3, result_dir = ?4, finished_at = ?5, failure_reason = ?7
+            SET status = ?1, exit_code = ?2, stderr = ?3, result_dir = ?4, finished_at = ?5, failure_reason = ?7,
+                failure_seq = CASE WHEN ?1='failed' THEN COALESCE(failure_seq,(SELECT COALESCE(MAX(failure_seq),0)+1 FROM items)) END
             WHERE id = ?6
             "#,
         )
@@ -911,6 +912,175 @@ mod tests {
         assert_eq!(active.run_id, next);
         assert!(active.groups.is_empty());
         assert!(!active.completed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migrate_generated_reasons_preserves_command_output() -> Result<()> {
+        let mut store = database().await?;
+        let run = store.create_job(&job(), []).await?;
+        let cases = [
+            (
+                Some(0),
+                "",
+                "Отсутствуют объявленные результаты",
+                "Missing declared outputs",
+            ),
+            (
+                Some(42),
+                " \n",
+                "Код завершения 42, stderr пуст",
+                "Exit code 42, empty stderr",
+            ),
+            (None, "", "Причина неизвестна", "Unknown cause"),
+            (
+                Some(1),
+                "Причина неизвестна",
+                "Причина неизвестна",
+                "Причина неизвестна",
+            ),
+        ];
+        for (i, (code, stderr, old, _)) in cases.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO items(job_id,path,rel_path,status,exit_code,stderr,failure_reason)
+                VALUES (?1,?2,?2,'failed',?3,?4,?5)",
+            )
+            .bind(run)
+            .bind(format!("{i}.txt"))
+            .bind(code)
+            .bind(stderr)
+            .bind(old)
+            .execute(&mut store.conn)
+            .await?;
+        }
+        store.migrate().await?;
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT stderr,failure_reason FROM items ORDER BY id")
+                .fetch_all(&mut store.conn)
+                .await?;
+        for ((stderr, reason), (_, original, _, expected)) in rows.into_iter().zip(cases) {
+            assert_eq!(stderr, original);
+            assert_eq!(reason, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_feed_cursors_scope_and_member_pages() -> Result<()> {
+        use kapella_job_info::{ERROR_PAGE_SIZE, ErrorQuery::*, ErrorReport::*};
+        let mut store = database().await?;
+        let FeedOpened(empty) = store.errors(OpenFeed(None)).await? else {
+            panic!()
+        };
+        assert!(empty.initial_runs.is_empty());
+        let first = store.create_job(&job(), [item("first")]).await?;
+        let (_, one) = store.lease_next("a").await?.unwrap();
+        store
+            .complete_item(one.id, ItemStatus::Failed, 1, "A", None)
+            .await?;
+        let FeedOpened(scope) = store.errors(OpenFeed(None)).await? else {
+            panic!()
+        };
+        assert_eq!(scope.initial_runs, [first]);
+        let FeedOpened(pinned) = store.errors(OpenFeed(Some(first))).await? else {
+            panic!()
+        };
+        let n = ERROR_PAGE_SIZE + 1;
+        let next = store
+            .create_job(&job(), (0..n).map(|i| item(&format!("file{i}"))))
+            .await?;
+        // Completion order is independent of item IDs.
+        let mut ids = Vec::new();
+        for _ in 0..n {
+            ids.push(store.lease_next("b").await?.unwrap().1.id);
+        }
+        for &id in ids.iter().rev() {
+            store
+                .complete_item(id, ItemStatus::Failed, 42, "A", None)
+                .await?;
+        }
+        let Events(batch) = store
+            .errors(FeedPage {
+                scope: scope.clone(),
+                after: 0,
+            })
+            .await?
+        else {
+            panic!()
+        };
+        assert_eq!(batch.len(), ERROR_PAGE_SIZE);
+        assert!(
+            batch
+                .windows(2)
+                .all(|pair| pair[0].sequence < pair[1].sequence)
+        );
+        let Events(tail) = store
+            .errors(FeedPage {
+                scope,
+                after: batch.last().unwrap().sequence,
+            })
+            .await?
+        else {
+            panic!()
+        };
+        assert_eq!(tail.len(), 2);
+        let Events(filtered) = store
+            .errors(FeedPage {
+                scope: pinned,
+                after: 0,
+            })
+            .await?
+        else {
+            panic!()
+        };
+        assert_eq!(filtered.len(), 1);
+        let Members(page) = store
+            .errors(GroupPage {
+                run: next,
+                reason: "A".into(),
+                after: 0,
+            })
+            .await?
+        else {
+            panic!()
+        };
+        assert_eq!(page[0].id, *ids.last().unwrap());
+        let Members(last) = store
+            .errors(GroupPage {
+                run: next,
+                reason: "A".into(),
+                after: page.last().unwrap().sequence,
+            })
+            .await?
+        else {
+            panic!()
+        };
+        assert_eq!(last[0].id, ids[0]);
+        sqlx::query("UPDATE items SET failure_seq=NULL,finished_at=1")
+            .execute(&mut store.conn)
+            .await?;
+        store.migrate().await?;
+        let Events(historical) = store
+            .errors(FeedPage {
+                scope: empty,
+                after: 0,
+            })
+            .await?
+        else {
+            panic!()
+        };
+        assert_eq!(historical[0].run, first);
+        let Members(reordered) = store
+            .errors(GroupPage {
+                run: next,
+                reason: "A".into(),
+                after: 0,
+            })
+            .await?
+        else {
+            panic!()
+        };
+        assert_eq!(reordered[0].id, ids[0]);
         Ok(())
     }
 

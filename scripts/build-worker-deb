@@ -15,7 +15,7 @@ stage=$(mktemp -d "$out/.worker.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 pkg=$stage/kapella-worker
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-version="${version}-${DEBIAN_REVISION:-5}"
+version="${version}-${DEBIAN_REVISION:-6}"
 dpkg --validate-version "$version"
 cargo build --target-dir target --release --locked -p kapella -p musikant
 install -d "$pkg/usr/bin" "$pkg/DEBIAN" "$pkg/usr/lib/systemd/system"

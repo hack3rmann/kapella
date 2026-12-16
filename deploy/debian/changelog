@@ -1,3 +1,10 @@
+kapella (0.1.0-6) unstable; urgency=medium
+
+  * Replace errors --follow with an interactive failure browser.
+  * Color the text summary in terminals and support NO_COLOR.
+
+ -- Kapella maintainers <noreply@users.noreply.github.com>  Wed, 16 Dec 2026 11:00:00 +0000
+
 kapella (0.1.0-5) unstable; urgency=medium
 
   * Add run and worker diagnostics to the operator CLI.

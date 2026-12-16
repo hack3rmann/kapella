@@ -91,10 +91,45 @@ pub enum WorkerState {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ErrorQuery {
     Run(Option<i64>),
     Item(i64),
+    OpenFeed(Option<i64>),
+    FeedPage {
+        scope: FeedScope,
+        after: i64,
+    },
+    GroupPage {
+        run: i64,
+        reason: String,
+        after: i64,
+    },
+}
+
+pub const ERROR_PAGE_SIZE: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FeedScope {
+    pub initial_runs: Vec<i64>,
+    pub newer_than: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FailureEvent {
+    pub sequence: i64,
+    pub run: i64,
+    pub job: String,
+    pub reason: String,
+    pub worker: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FailedMember {
+    pub sequence: i64,
+    pub id: i64,
+    pub path: PathBuf,
+    pub worker: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -117,6 +152,9 @@ pub struct RunErrors {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ErrorReport {
+    FeedOpened(FeedScope),
+    Events(Vec<FailureEvent>),
+    Members(Vec<FailedMember>),
     NoRuns,
     Run(RunErrors),
     Item {

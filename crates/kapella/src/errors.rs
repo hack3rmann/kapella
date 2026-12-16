@@ -1,44 +1,78 @@
-use cbor2::async_io::tokio::{read_value, write_value};
-use kapella_job_info::{ErrorQuery, ErrorReport, IpcRequest, IpcResponse, RunErrors};
+use comfy_table::{Attribute, Cell, Color, ContentArrangement, Table, presets::UTF8_NO_BORDERS};
+use crossterm::style::Stylize;
+use kapella_job_info::{ErrorGroup, ErrorReport, RunErrors};
 use std::io::{self, IsTerminal};
-use tokio::net::UnixStream;
 
-const UNKNOWN: &str = "неизвестно";
+const UNKNOWN: &str = "unknown";
 
-fn summary(run: &RunErrors, previous: Option<&RunErrors>) {
-    println!(
-        "{} · запуск {} · {} успешно · {} с ошибкой",
-        run.job, run.run_id, run.done, run.failed
-    );
-    if run.groups.is_empty() {
-        println!("Ошибок нет");
-        return;
+fn error_table<'a>(groups: impl Iterator<Item = &'a ErrorGroup>, width: u16, color: bool) -> Table {
+    let mut table = Table::new();
+    if !color {
+        table.force_no_tty();
     }
-    println!("Задач  Пример задачи  Воркеры  Ошибка");
-    for group in &run.groups {
-        if previous.is_some_and(|p| p.groups.contains(group)) {
-            continue;
-        }
-        let workers: Vec<_> = group
+    table.style_text_only();
+    table
+        .load_style(UTF8_NO_BORDERS)
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_width(width)
+        .set_header(
+            ["Items", "Example item", "Workers", "Error"]
+                .map(|h| Cell::new(h).add_attribute(Attribute::Bold)),
+        );
+    for group in groups {
+        let workers = group
             .workers
             .iter()
             .map(|w| w.as_deref().unwrap_or(UNKNOWN))
-            .collect();
-        println!(
-            "{:5}  {:12}  {}  {}",
-            group.count,
-            group.example,
-            workers.join(", "),
-            group.reason
-        );
+            .collect::<Vec<_>>()
+            .join(", ");
+        table.add_row([
+            Cell::new(group.count).fg(Color::Red),
+            Cell::new(group.example).fg(Color::Cyan),
+            Cell::new_owned(workers),
+            Cell::new(&group.reason).fg(Color::Yellow),
+        ]);
+    }
+    table
+}
+
+fn summary(run: &RunErrors) {
+    let color = io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
+    let succeeded = format!("{} succeeded", run.done);
+    let failed = format!("{} failed", run.failed);
+    let mut done_label = succeeded.stylize();
+    let mut failed_label = failed.stylize();
+    if color && run.done > 0 {
+        done_label = done_label.green();
+    }
+    if color && run.failed > 0 {
+        failed_label = failed_label.red().bold();
+    }
+    println!(
+        "{} · run {} · {done_label} · {failed_label}",
+        run.job, run.run_id
+    );
+    if run.groups.is_empty() {
+        println!("No errors");
+        return;
+    }
+    let width = rustix::termios::tcgetwinsize(io::stdout())
+        .ok()
+        .map(|size| size.ws_col)
+        .filter(|width| *width > 0)
+        .unwrap_or(100);
+    let table = error_table(run.groups.iter(), width, color);
+    if !table.is_empty() {
+        println!("{table}");
     }
 }
 
-pub async fn show(ipc: &mut UnixStream, report: ErrorReport, follow: bool) -> io::Result<()> {
-    let mut run = match report {
+pub fn show(report: ErrorReport) -> io::Result<()> {
+    match report {
         ErrorReport::NoRuns => {
-            println!("Запусков пока нет");
-            return Ok(());
+            println!("No runs yet");
         }
         ErrorReport::Item {
             item_id,
@@ -49,41 +83,57 @@ pub async fn show(ipc: &mut UnixStream, report: ErrorReport, follow: bool) -> io
             stderr,
         } => {
             println!(
-                "Задача {item_id} · запуск {run_id}\nМодель: {}\nВоркер: {}\nКод завершения: {}\nstderr:",
+                "Item {item_id} · run {run_id}\nInput: {}\nWorker: {}\nExit code: {}\nstderr:",
                 path.display(),
                 worker.as_deref().unwrap_or(UNKNOWN),
                 exit_code.map_or_else(|| UNKNOWN.into(), |v| v.to_string())
             );
             print!("{stderr}");
-            return Ok(());
         }
-        ErrorReport::Run(run) => run,
-    };
-    let screen = follow && !run.completed && io::stdout().is_terminal();
-    if screen {
-        print!("\x1b[2J\x1b[H");
-    }
-    summary(&run, None);
-    while follow && !run.completed {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        write_value(
-            &mut *ipc,
-            &IpcRequest::Errors(ErrorQuery::Run(Some(run.run_id))),
-        )
-        .await
-        .map_err(io::Error::other)?;
-        let next = match read_value(&mut *ipc).await.map_err(io::Error::other)? {
-            IpcResponse::Errors(ErrorReport::Run(next)) => next,
-            IpcResponse::Err { message } => return Err(io::Error::other(message)),
-            _ => return Err(io::Error::other("expected run error report")),
-        };
-        if next.failed != run.failed || next.completed || (screen && next.done != run.done) {
-            if screen {
-                print!("\x1b[2J\x1b[H");
-            }
-            summary(&next, if screen { None } else { Some(&run) });
-        }
-        run = next;
+        ErrorReport::Run(run) => summary(&run),
+        _ => return Err(io::Error::other("unexpected interactive report")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_align_with_wrapped_worker_and_error_cells() {
+        let groups = [
+            ErrorGroup {
+                count: 2,
+                example: 2104,
+                workers: vec![Some("build-worker-a".into()), Some("build-worker-b".into())],
+                reason: "diagnostic failure".into(),
+            },
+            ErrorGroup {
+                count: 71,
+                example: 1905,
+                workers: vec![None],
+                reason: "git clone: Host key verification failed".into(),
+            },
+        ];
+        for width in [60, 80, 120] {
+            let output = error_table(groups.iter(), width, false).to_string();
+            let separators = |line: &str| {
+                line.chars()
+                    .enumerate()
+                    .filter_map(|(i, c)| (c == '┆').then_some(i))
+                    .collect::<Vec<_>>()
+            };
+            let header = separators(output.lines().next().unwrap());
+            assert_eq!(header.len(), 3);
+            for line in output.lines() {
+                assert!(line.chars().count() <= usize::from(width));
+                if line.contains('┆') {
+                    assert_eq!(separators(line), header);
+                }
+            }
+            assert!(output.contains("build-worker-a") && output.contains("build-worker-b"));
+            assert!(output.contains(UNKNOWN));
+        }
+    }
 }

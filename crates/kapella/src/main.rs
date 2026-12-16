@@ -1,5 +1,6 @@
 mod enroll;
 mod errors;
+mod tui;
 use cbor2::async_io::tokio::{read_value, write_value};
 use clap::{Parser, Subcommand};
 use display_error_chain::ErrorChainExt as _;
@@ -44,7 +45,19 @@ async fn main() {
     } else {
         SYSTEM_SOCKET
     };
-    let follow = matches!(args.command, ArgCommand::Errors { follow: true, .. });
+    let interactive = matches!(
+        args.command,
+        ArgCommand::Errors {
+            interactive: true,
+            ..
+        }
+    );
+    if interactive
+        && !(std::io::IsTerminal::is_terminal(&io::stdin())
+            && std::io::IsTerminal::is_terminal(&io::stdout()))
+    {
+        panic!("interactive mode requires a terminal; use kapella errors for text output");
+    }
     let request = match args.command {
         ArgCommand::Master {
             command: MasterAction::Init,
@@ -80,6 +93,11 @@ async fn main() {
                 duration,
             }
         }
+        ArgCommand::Errors {
+            interactive: true,
+            run,
+            ..
+        } => IpcRequest::Errors(ErrorQuery::OpenFeed(run)),
         ArgCommand::Errors { item, run, .. } => {
             IpcRequest::Errors(item.map_or(ErrorQuery::Run(run), ErrorQuery::Item))
         }
@@ -96,6 +114,15 @@ async fn main() {
             )
         });
 
+    if interactive {
+        let IpcRequest::Errors(query) = request else {
+            unreachable!()
+        };
+        tui::run(ipc, query)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.chain()));
+        return;
+    }
     write_value(&mut ipc, &request)
         .await
         .unwrap_or_else(|error| {
@@ -106,9 +133,9 @@ async fn main() {
     });
 
     match response {
-        IpcResponse::Errors(report) => errors::show(&mut ipc, report, follow)
-            .await
-            .unwrap_or_else(|e| panic!("{}", e.chain())),
+        IpcResponse::Errors(report) => {
+            errors::show(report).unwrap_or_else(|e| panic!("{}", e.chain()))
+        }
         IpcResponse::WorkerRequested { name, decision } => {
             let confirm = async {
                 loop {
@@ -221,11 +248,11 @@ enum ArgCommand {
         #[arg(long)]
         run: Option<i64>,
         /// Show one failed task and its full saved stderr
-        #[arg(long, conflicts_with_all = ["run", "follow"])]
+        #[arg(long, conflicts_with_all = ["run", "interactive"])]
         item: Option<i64>,
-        /// Update until the selected run finishes
-        #[arg(long)]
-        follow: bool,
+        /// Browse live failure groups, workers, items and stderr
+        #[arg(short, long)]
+        interactive: bool,
     },
     /// Show queue status
     Status,

@@ -1,6 +1,7 @@
 use super::{Result, Store, StoreError};
+use kapella_job_info::{ERROR_PAGE_SIZE, FailedMember, FailureEvent, FeedScope};
 use kapella_job_info::{ErrorGroup, ErrorQuery, ErrorReport, RunErrors};
-use sqlx::{Row, Sqlite, Transaction};
+use sqlx::{Connection, Row, Sqlite, Transaction};
 use std::collections::BTreeMap;
 
 pub(super) fn failure_reason(stderr: &str, exit_code: Option<i32>) -> String {
@@ -36,9 +37,9 @@ pub(super) fn failure_reason(stderr: &str, exit_code: Option<i32>) -> String {
         line.to_owned()
     } else {
         match exit_code {
-            Some(0) => "Отсутствуют объявленные результаты".into(),
-            Some(code) => format!("Код завершения {code}, stderr пуст"),
-            None => "Причина неизвестна".into(),
+            Some(0) => "Missing declared outputs".into(),
+            Some(code) => format!("Exit code {code}, empty stderr"),
+            None => "Unknown cause".into(),
         }
     };
     reason
@@ -63,9 +64,39 @@ pub(super) async fn migrate(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
             .await?;
     }
     sqlx::query("CREATE INDEX IF NOT EXISTS items_run_errors ON items(job_id,status,failure_reason,worker_name)").execute(&mut **tx).await?;
+    if !columns.iter().any(|c| c == "failure_seq") {
+        sqlx::query("ALTER TABLE items ADD COLUMN failure_seq INTEGER")
+            .execute(&mut **tx)
+            .await?;
+    }
+    sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS items_failure_seq ON items(failure_seq)")
+        .execute(&mut **tx)
+        .await?;
+    // A bulk UPDATE can spill a statement journal containing old stderr blobs to
+    // /tmp, which is read-only in the master service. Order only the metadata.
+    let mut pending: Vec<(Option<i64>, i64)> = sqlx::query_as(
+        "SELECT finished_at,id FROM items WHERE status='failed' AND failure_seq IS NULL",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    pending.sort_unstable();
+    let mut sequence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(failure_seq),0) FROM items")
+        .fetch_one(&mut **tx)
+        .await?;
+    for (_, id) in pending {
+        sequence += 1;
+        sqlx::query("UPDATE items SET failure_seq=? WHERE id=?")
+            .bind(sequence)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
     let mut last_id = 0i64;
     loop {
-        let batch = sqlx::query("SELECT id, stderr, exit_code FROM items WHERE id>? AND status='failed' AND failure_reason IS NULL ORDER BY id LIMIT 32")
+        let batch = sqlx::query("SELECT id, stderr, exit_code FROM items WHERE id>? AND status='failed' AND (
+            failure_reason IS NULL OR failure_reason IN (
+                'Отсутствуют объявленные результаты', 'Причина неизвестна', 'Код завершения ' || exit_code || ', stderr пуст'
+            )) ORDER BY id LIMIT 32")
             .bind(last_id).fetch_all(&mut **tx).await?;
         if batch.is_empty() {
             break;
@@ -95,6 +126,64 @@ impl Store {
 
     pub async fn errors(&mut self, query: ErrorQuery) -> Result<ErrorReport> {
         match query {
+            ErrorQuery::OpenFeed(run) => {
+                let mut tx = self.conn.begin().await?;
+                let newest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id),0) FROM jobs")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                let mut initial_runs:Vec<i64> = sqlx::query_scalar("SELECT id FROM jobs WHERE id=?1 OR (?1 IS NULL AND status='active') ORDER BY id")
+                    .bind(run).fetch_all(&mut *tx).await?;
+                if initial_runs.is_empty() {
+                    if let Some(id) = run {
+                        return Err(StoreError::UnknownRun(id));
+                    }
+                    if newest > 0 {
+                        initial_runs.push(newest);
+                    }
+                }
+                tx.commit().await?;
+                Ok(ErrorReport::FeedOpened(FeedScope {
+                    initial_runs,
+                    newer_than: run.is_none().then_some(newest),
+                }))
+            }
+            ErrorQuery::FeedPage { scope, after } => {
+                let rows=sqlx::query("SELECT i.failure_seq,i.job_id,j.logical_id,i.failure_reason,i.worker_name
+                    FROM items i JOIN jobs j ON i.job_id=j.id WHERE i.failure_seq>? AND
+                    (i.job_id IN (SELECT value FROM json_each(?)) OR i.job_id>?) ORDER BY i.failure_seq LIMIT ?")
+                    .bind(after).bind(serde_json::to_string(&scope.initial_runs)?).bind(scope.newer_than)
+                    .bind(ERROR_PAGE_SIZE as i64).fetch_all(&mut self.conn).await?;
+                let events = rows
+                    .iter()
+                    .map(|r| {
+                        Ok(FailureEvent {
+                            sequence: r.try_get(0)?,
+                            run: r.try_get(1)?,
+                            job: r.try_get(2)?,
+                            reason: r.try_get(3)?,
+                            worker: r.try_get(4)?,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(ErrorReport::Events(events))
+            }
+            ErrorQuery::GroupPage { run, reason, after } => {
+                let rows=sqlx::query("SELECT failure_seq,id,path,worker_name FROM items WHERE job_id=? AND status='failed'
+                    AND failure_reason=? AND failure_seq>? ORDER BY failure_seq LIMIT ?")
+                    .bind(run).bind(reason).bind(after).bind(ERROR_PAGE_SIZE as i64).fetch_all(&mut self.conn).await?;
+                let items = rows
+                    .iter()
+                    .map(|r| {
+                        Ok(FailedMember {
+                            sequence: r.try_get(0)?,
+                            id: r.try_get(1)?,
+                            path: r.try_get::<String, _>(2)?.into(),
+                            worker: r.try_get(3)?,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(ErrorReport::Members(items))
+            }
             ErrorQuery::Item(item_id) => {
                 let row = sqlx::query(
                     "SELECT job_id,status,path,worker_name,exit_code,stderr FROM items WHERE id=?",
