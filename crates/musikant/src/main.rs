@@ -135,6 +135,7 @@ async fn run_session(
     mut socket: UnixStream,
     env_root: PathBuf,
 ) -> Result<(), WorkerError> {
+    write_value(&mut socket, &kapella_job_info::RUNNER_PROTOCOL).await?;
     loop {
         let job = select! {
             _ = cancel.cancelled() => break,
@@ -221,7 +222,7 @@ async fn run_job(
     fs::create_dir_all(workdir).await?;
 
     let env_dir = env_root.join(job.env.id.as_str());
-    let _env_lock = environment::prepare(&env_dir, &job.env).await?;
+    let (_env_lock, env_dir) = environment::prepare(&env_dir, &job.env).await?;
 
     let unpacked = {
         let archive = input_archive.to_path_buf();

@@ -288,8 +288,11 @@ pub async fn run(
         {
             let runner = runner.clone();
             data.spawn(async move {
-                let mut stream =
-                    timeout(Duration::from_secs(10), subsystem(&session, "kapella-data")).await??;
+                let mut stream = timeout(
+                    Duration::from_secs(10),
+                    subsystem(&session, "kapella-data-v2"),
+                )
+                .await??;
                 let mut local = UnixStream::connect(runner).await?;
                 tokio::io::copy_bidirectional(&mut stream, &mut local).await?;
                 Ok::<_, io::Error>(())

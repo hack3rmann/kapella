@@ -6,6 +6,9 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// A runner confirms its protocol version before the master leases an item.
+pub const RUNNER_PROTOCOL: u16 = 2;
+
 pub const LOG_BYTE_CAP: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -84,6 +87,8 @@ pub enum WorkerState {
     Offline,
     Idle,
     Busy {
+        #[serde(default)]
+        run_id: Option<i64>,
         job_id: String,
         item_id: i64,
         path: PathBuf,
@@ -168,6 +173,17 @@ pub enum ErrorReport {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunProgress {
+    pub run_id: i64,
+    pub job_id: String,
+    pub state: String,
+    pub pending: u64,
+    pub leased: u64,
+    pub done: u64,
+    pub failed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IpcResponse {
     Errors(ErrorReport),
     WorkerRequested {
@@ -178,6 +194,8 @@ pub enum IpcResponse {
         message: String,
     },
     Status {
+        #[serde(default)]
+        runs: Option<Vec<RunProgress>>,
         pending: u64,
         leased: u64,
         done: u64,

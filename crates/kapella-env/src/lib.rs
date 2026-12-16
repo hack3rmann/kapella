@@ -24,6 +24,12 @@ impl AsRef<str> for KapellaEnvId {
 pub struct KapellaEnv {
     pub id: KapellaEnvId,
     pub setup: String,
+    /// Monotonic revision of the active run set on this master.
+    #[serde(default)]
+    pub snapshot: i64,
+    /// Pins for finished runs can be released at the next cache access.
+    #[serde(default)]
+    pub active_tokens: Vec<String>,
     /// SHA-256 hex of setup body (+ watched files). Worker rebuilds env on mismatch.
     pub fingerprint: String,
     #[serde(default)]

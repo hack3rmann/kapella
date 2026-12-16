@@ -120,7 +120,7 @@ impl Store {
         &mut self,
         run: Option<i64>,
     ) -> Result<Option<(i64, String, String)>> {
-        Ok(sqlx::query_as("SELECT id,logical_id,status FROM jobs WHERE ?1 IS NULL OR id=?1 ORDER BY (status='active') DESC,id DESC LIMIT 1")
+        Ok(sqlx::query_as("SELECT id,logical_id,status FROM jobs WHERE ?1 IS NULL OR id=?1 ORDER BY (status='active') DESC,completion_order DESC,id DESC LIMIT 1")
             .bind(run).fetch_optional(&mut self.conn).await?)
     }
 
@@ -138,7 +138,7 @@ impl Store {
                         return Err(StoreError::UnknownRun(id));
                     }
                     if newest > 0 {
-                        initial_runs.push(newest);
+                        initial_runs.push(sqlx::query_scalar("SELECT id FROM jobs ORDER BY completion_order DESC, id DESC LIMIT 1").fetch_one(&mut *tx).await?);
                     }
                 }
                 tx.commit().await?;

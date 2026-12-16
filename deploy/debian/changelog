@@ -1,3 +1,11 @@
+kapella (0.1.0-8) unstable; urgency=medium
+
+  * Report progress per run and schedule simultaneous jobs in round-robin order.
+  * Pin worker environment builds to runs and isolate rebuilds of shared environments.
+  * Require the matching runner protocol before leasing an item.
+
+ -- Kapella maintainers <noreply@users.noreply.github.com>  Wed, 16 Dec 2026 17:00:00 +0000
+
 kapella (0.1.0-7) unstable; urgency=medium
 
   * Report operator and service failures with context and actionable diagnostics.

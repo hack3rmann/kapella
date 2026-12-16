@@ -29,8 +29,6 @@ pub enum JobError {
         #[source]
         source: io::Error,
     },
-    #[error("an active job already exists; finish it or wait")]
-    ActiveJobExists,
     #[error("no active job with id '{id}'")]
     NoActiveJob { id: String },
     #[error("cancelled")]
@@ -123,6 +121,8 @@ impl StoreReply {
 pub struct LeasedWork {
     pub job: JobRecord,
     pub item: ItemRecord,
+    pub snapshot: i64,
+    pub active_tokens: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -301,11 +301,32 @@ async fn handle_result(
                 None
             };
             if let Some((job, item)) = work {
+                let assignment = async {
+                    let active = store.active_run_tokens().await?;
+                    store.worker_assignment(session, Some(item.id)).await?;
+                    Ok(active)
+                }
+                .await;
+                let (snapshot, active_tokens) = match assignment {
+                    Ok(active) => active,
+                    Err(error) => {
+                        store.requeue_item(item.id).await?;
+                        return Err(error);
+                    }
+                };
                 leases.insert(session, item.id);
-                store.worker_assignment(session, Some(item.id)).await?;
                 let id = item.id;
-                if reply.try_send(Some(LeasedWork { job, item })).is_err() {
+                if reply
+                    .try_send(Some(LeasedWork {
+                        job,
+                        item,
+                        snapshot,
+                        active_tokens,
+                    }))
+                    .is_err()
+                {
                     store.requeue_item(id).await?;
+                    store.worker_assignment(session, None).await?;
                     leases.remove(&session);
                 }
             } else {
@@ -360,13 +381,6 @@ async fn start_job(
     cancel: CancellationToken,
 ) -> Result<String, JobError> {
     let loaded = until_cancel(cancel.child_token(), LoadedManifest::load(&job_dir)).await?;
-
-    if until_cancel(cancel.child_token(), store.active_job())
-        .await?
-        .is_some()
-    {
-        return Err(JobError::ActiveJobExists);
-    }
 
     check_outputs(&loaded.toml_dir, &loaded.manifest.job.outputs).await?;
     let dataset = map_dataset(
@@ -481,7 +495,7 @@ mod tests {
             .await,
             Err(JobError::Results { .. })
         ));
-        assert_eq!(store.status().await.unwrap().pending, 1);
+        assert_eq!(store.status().await.unwrap().runs[0].pending, 1);
         fs::remove_file(&results).unwrap();
         fs::create_dir(&results).unwrap();
         fs::set_permissions(&results, fs::Permissions::from_mode(0o555)).unwrap();

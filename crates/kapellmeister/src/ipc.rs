@@ -171,12 +171,18 @@ async fn handle_ipc(
             Ok(StoreReply::Status {
                 result: Ok(status), ..
             }) => IpcResponse::Status {
-                pending: status.pending,
-                leased: status.leased,
-                done: status.done,
-                failed: status.failed,
-                active_job: status.active_job,
-                run_id: status.run_id,
+                // Older clients require these fields to decode the response.
+                pending: status.runs.iter().map(|r| r.pending).sum(),
+                leased: status.runs.iter().map(|r| r.leased).sum(),
+                done: status.runs.iter().map(|r| r.done).sum(),
+                failed: status.runs.iter().map(|r| r.failed).sum(),
+                active_job: status
+                    .runs
+                    .last()
+                    .filter(|r| r.state == "active")
+                    .map(|r| r.job_id.clone()),
+                run_id: status.runs.last().map(|r| r.run_id),
+                runs: Some(status.runs),
                 workers: status.workers,
             },
             Ok(StoreReply::Errors {

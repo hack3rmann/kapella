@@ -230,7 +230,7 @@ impl server::Handler for WorkerConnection {
                     }
                 });
             }
-            "kapella-data"
+            "kapella-data-v2"
                 if self.control_started && !self.data_active.swap(true, Ordering::AcqRel) =>
             {
                 ssh.channel_success(id)?;
@@ -309,6 +309,14 @@ async fn serve_worker(
     cancel: CancellationToken,
     result_tx: &Sender<ItemResult>,
 ) -> Result<(), MusicError> {
+    let protocol = select! {
+        _ = cancel.cancelled() => return Ok(()),
+        result = tokio::time::timeout(Duration::from_secs(8),read_value::<u16,_>(&mut stream)) =>
+            result.map_err(io::Error::other)??,
+    };
+    if protocol != kapella_job_info::RUNNER_PROTOCOL {
+        return Err(io::Error::other("incompatible runner protocol").into());
+    }
     loop {
         let mut unexpected = [0u8; 1];
         let (reply, rx) = flume::bounded(1);
@@ -320,7 +328,12 @@ async fn serve_worker(
                 reply,
             })
             .await?;
-        let Some(LeasedWork { job, item }) = rx.recv_async().await.map_err(io::Error::other)?
+        let Some(LeasedWork {
+            job,
+            item,
+            snapshot,
+            active_tokens,
+        }) = rx.recv_async().await.map_err(io::Error::other)?
         else {
             select! {
                 _=cancel.cancelled()=>return Ok(()),
@@ -377,6 +390,8 @@ async fn serve_worker(
             id: KapellaJobId::new(item.id as u64),
             command: BashCommand(job.command.clone()),
             env: KapellaEnv {
+                snapshot,
+                active_tokens,
                 id: KapellaEnvId::new(job.env_id.as_str()),
                 setup: job.env_setup.clone(),
                 fingerprint: job.env_fingerprint.clone(),

@@ -33,6 +33,8 @@ pub enum StoreError {
         second: String,
         key: String,
     },
+    #[error("active run {0} already uses this job id or results directory")]
+    ActiveRunConflict(i64),
     #[error("unknown [env].id: {0}")]
     UnknownEnv(String),
     #[error("unknown worker: {0}")]
@@ -43,8 +45,6 @@ pub enum StoreError {
     MissingJob { job_id: i64, item_id: i64 },
     #[error("unknown job status: {0}")]
     UnknownJobStatus(String),
-    #[error("unknown item status: {0}")]
-    UnknownItemStatus(String),
     #[error("complete_item status must be done or failed")]
     InvalidCompleteStatus,
     #[error("unknown run {0}")]
@@ -59,7 +59,6 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 
 const INSERT_ITEM_SQL: &str =
     "INSERT OR IGNORE INTO items (job_id, path, rel_path, status) VALUES (?1, ?2, ?3, ?4)";
-const STATUS_COUNTS_SQL: &str = "SELECT status, COUNT(*) as count FROM items GROUP BY status";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,16 +100,6 @@ impl ItemStatus {
             Self::Leased => "leased",
             Self::Done => "done",
             Self::Failed => "failed",
-        }
-    }
-
-    fn parse(value: &str) -> Result<Self> {
-        match value {
-            "pending" => Ok(Self::Pending),
-            "leased" => Ok(Self::Leased),
-            "done" => Ok(Self::Done),
-            "failed" => Ok(Self::Failed),
-            other => Err(StoreError::UnknownItemStatus(other.to_string())),
         }
     }
 }
@@ -160,12 +149,7 @@ pub struct ItemRecord {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StatusCounts {
-    pub pending: u64,
-    pub leased: u64,
-    pub done: u64,
-    pub failed: u64,
-    pub run_id: Option<i64>,
-    pub active_job: Option<String>,
+    pub runs: Vec<kapella_job_info::RunProgress>,
     pub workers: Vec<WorkerStatus>,
 }
 
@@ -268,6 +252,29 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
+        if !has("completion_order") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN completion_order INTEGER")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE jobs SET status='completed' WHERE status='active' AND NOT EXISTS (SELECT 1 FROM items WHERE items.job_id=jobs.id)")
+                .execute(&mut *tx).await?;
+            sqlx::query("UPDATE jobs SET completion_order=id WHERE status='completed'")
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS jobs_completed_order ON jobs(completion_order)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS jobs_active_idx ON jobs(id) WHERE status='active'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS scheduler (singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_run INTEGER NOT NULL)").execute(&mut *tx).await?;
+        sqlx::query("INSERT OR IGNORE INTO scheduler VALUES (1,0)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS items_lease_queue ON items(job_id,id) WHERE status='pending'").execute(&mut *tx).await?;
         errors::migrate(&mut tx).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS items_status_idx ON items(status);")
             .execute(&mut *tx)
@@ -278,6 +285,14 @@ impl Store {
             job_id INTEGER PRIMARY KEY REFERENCES jobs(id), generation INTEGER NOT NULL,
             rerun_if TEXT, run_token TEXT NOT NULL
         )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        // A pre-policy unfinished run also needs a stable token for worker pins.
+        sqlx::query(
+            "INSERT OR IGNORE INTO job_env_policy(job_id,generation,run_token)
+            SELECT id,0,lower(hex(randomblob(16))) FROM jobs WHERE status='active'
+            AND NOT EXISTS (SELECT 1 FROM job_env_policy WHERE job_id=jobs.id)",
         )
         .execute(&mut *tx)
         .await?;
@@ -346,7 +361,17 @@ impl Store {
         job: &NewJob,
         items: impl IntoIterator<Item = (PathBuf, String)>,
     ) -> Result<i64> {
-        let mut tx = self.conn.begin().await?;
+        let mut tx = self.conn.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(run) = sqlx::query_scalar(
+            "SELECT id FROM jobs WHERE status='active' AND (logical_id=? OR results_root=?)",
+        )
+        .bind(&job.logical_id)
+        .bind(job.results_root.to_string_lossy().as_ref())
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::ActiveRunConflict(run));
+        }
         let now = now_secs();
         let result = sqlx::query(
             r#"
@@ -372,7 +397,9 @@ impl Store {
         sqlx::query("INSERT INTO job_env_policy(job_id,generation,rerun_if,run_token)
             VALUES (?, COALESCE((SELECT generation FROM env_generations WHERE env_id=?),0), ?, lower(hex(randomblob(16))))")
             .bind(id).bind(&job.env_id).bind(&job.rerun_if).execute(&mut *tx).await?;
-        Self::write_items(&mut tx, id, items, true).await?;
+        if Self::write_items(&mut tx, id, items, true).await? == 0 {
+            Self::finish_run(&mut tx, id).await?;
+        }
         tx.commit().await?;
         Ok(id)
     }
@@ -412,12 +439,16 @@ impl Store {
     }
 
     pub async fn job(&mut self, job_id: i64) -> Result<Option<JobRecord>> {
+        Self::read_job(&mut self.conn, job_id).await
+    }
+
+    async fn read_job(conn: &mut SqliteConnection, job_id: i64) -> Result<Option<JobRecord>> {
         let row = sqlx::query(
             "SELECT id, logical_id, command, env_id, env_setup, env_fingerprint, outputs_json, toml_dir, results_root, status, result_layout, policy.rerun_if, policy.run_token, COALESCE(policy.generation,0) AS generation
              FROM jobs LEFT JOIN job_env_policy policy ON policy.job_id=jobs.id WHERE id = ?1",
         )
         .bind(job_id)
-        .fetch_optional(&mut self.conn)
+        .fetch_optional(conn)
         .await?;
 
         row.map(|row| job_from_row(&row)).transpose()
@@ -486,14 +517,16 @@ impl Store {
     }
 
     pub async fn lease_next(&mut self, worker: &str) -> Result<Option<(JobRecord, ItemRecord)>> {
+        let mut tx = self.conn.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query(
-            "SELECT id, job_id, path, rel_path, status FROM items WHERE status = ?1 ORDER BY id ASC LIMIT 1",
-        )
-        .bind(ItemStatus::Pending.as_str())
-        .fetch_optional(&mut self.conn)
-        .await?;
+            "SELECT id, job_id, path, rel_path, status FROM items WHERE status='pending' AND job_id=(
+                SELECT j.id FROM jobs j CROSS JOIN scheduler s WHERE j.status='active'
+                AND EXISTS (SELECT 1 FROM items i WHERE i.job_id=j.id AND i.status='pending')
+                ORDER BY (j.id <= s.last_run), j.id LIMIT 1) ORDER BY id LIMIT 1",
+        ).fetch_optional(&mut *tx).await?;
 
         let Some(row) = row else {
+            tx.commit().await?;
             return Ok(None);
         };
 
@@ -515,17 +548,21 @@ impl Store {
             .bind(item.id)
             .bind(ItemStatus::Pending.as_str())
             .bind(worker)
-            .execute(&mut self.conn)
+            .execute(&mut *tx)
             .await?;
-        item.status = ItemStatus::Leased;
-
-        let Some(job) = self.job(item.job_id).await? else {
+        sqlx::query("UPDATE scheduler SET last_run=? WHERE singleton=1")
+            .bind(item.job_id)
+            .execute(&mut *tx)
+            .await?;
+        let Some(job) = Self::read_job(&mut tx, item.job_id).await? else {
             return Err(StoreError::MissingJob {
                 job_id: item.job_id,
                 item_id: item.id,
             });
         };
 
+        tx.commit().await?;
+        item.status = ItemStatus::Leased;
         Ok(Some((job, item)))
     }
 
@@ -590,16 +627,30 @@ impl Store {
             .try_get("count")?;
 
             if remaining == 0 {
-                sqlx::query("UPDATE jobs SET status = ?1 WHERE id = ?2")
-                    .bind(JobStatus::Completed.as_str())
-                    .bind(job_id)
-                    .execute(&mut *tx)
-                    .await?;
+                Self::finish_run(&mut tx, job_id).await?;
             }
         }
 
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn finish_run(conn: &mut SqliteConnection, id: i64) -> Result<()> {
+        sqlx::query("UPDATE jobs SET status='completed', completion_order=(SELECT COALESCE(MAX(completion_order),0)+1 FROM jobs) WHERE id=? AND status='active'")
+            .bind(id).execute(conn).await?;
+        Ok(())
+    }
+
+    pub async fn active_run_tokens(&mut self) -> Result<(i64, Vec<String>)> {
+        // A start or completion advances this revision. A late delivery from an
+        // earlier worker session must not discard newer environment pins.
+        let snapshot = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(id),0)+(SELECT COALESCE(MAX(completion_order),0) FROM jobs) FROM jobs"
+        ).fetch_one(&mut self.conn).await?;
+        let tokens = sqlx::query_scalar(
+            "SELECT run_token FROM job_env_policy JOIN jobs ON jobs.id=job_id WHERE status='active'"
+        ).fetch_all(&mut self.conn).await?;
+        Ok((snapshot, tokens))
     }
 
     pub async fn control(
@@ -704,28 +755,32 @@ impl Store {
 
     pub async fn status(&mut self) -> Result<StatusCounts> {
         let mut counts = StatusCounts::default();
-        let rows = sqlx::query(STATUS_COUNTS_SQL)
-            .fetch_all(&mut self.conn)
-            .await?;
-
+        let rows = sqlx::query(
+            "SELECT j.id,j.logical_id,j.status,
+            COUNT(i.id) FILTER (WHERE i.status='pending') AS pending,
+            COUNT(i.id) FILTER (WHERE i.status='leased') AS leased,
+            COUNT(i.id) FILTER (WHERE i.status='done') AS done,
+            COUNT(i.id) FILTER (WHERE i.status='failed') AS failed
+            FROM jobs j LEFT JOIN items i ON i.job_id=j.id
+            WHERE j.status='active' OR (NOT EXISTS(SELECT 1 FROM jobs WHERE status='active')
+            AND j.completion_order=(SELECT MAX(completion_order) FROM jobs))
+            GROUP BY j.id ORDER BY j.id",
+        )
+        .fetch_all(&mut self.conn)
+        .await?;
         for row in rows {
-            let status: String = row.try_get("status")?;
-            let count: i64 = row.try_get("count")?;
-            let count = count as u64;
-            match ItemStatus::parse(&status)? {
-                ItemStatus::Pending => counts.pending = count,
-                ItemStatus::Leased => counts.leased = count,
-                ItemStatus::Done => counts.done = count,
-                ItemStatus::Failed => counts.failed = count,
-            }
-        }
-
-        if let Some((id, job, status)) = self.error_run(None).await? {
-            counts.run_id = Some(id);
-            counts.active_job = (status == "active").then_some(job);
+            counts.runs.push(kapella_job_info::RunProgress {
+                run_id: row.try_get("id")?,
+                job_id: row.try_get("logical_id")?,
+                state: row.try_get("status")?,
+                pending: row.try_get::<i64, _>("pending")? as u64,
+                leased: row.try_get::<i64, _>("leased")? as u64,
+                done: row.try_get::<i64, _>("done")? as u64,
+                failed: row.try_get::<i64, _>("failed")? as u64,
+            });
         }
         let rows = sqlx::query(
-            "SELECT w.name, w.ip, w.session, w.item_id, w.started_at, i.path, j.logical_id, c.desired,c.applied
+            "SELECT w.name, w.ip, w.session, w.item_id, w.started_at, i.path, i.job_id AS run_id, j.logical_id, c.desired,c.applied
              FROM workers w LEFT JOIN items i ON i.id=w.item_id
              LEFT JOIN jobs j ON j.id=i.job_id LEFT JOIN worker_control c ON c.name=w.name ORDER BY w.name",
         )
@@ -739,6 +794,7 @@ impl Store {
                 (None, _) => WorkerState::Offline,
                 (Some(_), None) => WorkerState::Idle,
                 (Some(_), Some(item_id)) => WorkerState::Busy {
+                    run_id: row.try_get("run_id")?,
                     job_id: row.try_get("logical_id")?,
                     item_id,
                     path: PathBuf::from(row.try_get::<String, _>("path")?),
@@ -882,9 +938,9 @@ mod tests {
             .complete_item(second.id, ItemStatus::Failed, 128, log, None)
             .await?;
         store.migrate().await?;
-        assert_eq!(store.status().await?.run_id, Some(run));
+        assert_eq!(store.status().await?.runs[0].run_id, run);
         let next = store.create_job(&job(), [item("c.off")]).await?;
-        assert_eq!(store.status().await?.run_id, Some(next));
+        assert_eq!(store.status().await?.runs[0].run_id, next);
         let ErrorReport::Run(report) = store.errors(ErrorQuery::Run(Some(run))).await? else {
             panic!()
         };
@@ -1134,7 +1190,7 @@ mod tests {
         let obsolete: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name IN ('env_vars_json', 'env_setup_name')")
             .fetch_one(&mut store.conn).await?;
         assert_eq!(obsolete, 0);
-        assert_eq!(store.status().await?.done, 1);
+        assert_eq!(store.status().await?.runs[0].done, 1);
 
         let mut new_job = job();
         new_job.env_setup = "mkdir -p bin\nprintf ok > bin/ready".into();
@@ -1213,6 +1269,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn round_robin_resume_and_last_completion() -> Result<()> {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("store");
+        let mut store = Store::open(&db).await?;
+        assert!(store.status().await?.runs.is_empty());
+        let history = store.create_job(&job(), [item("old")]).await?;
+        let old = store.lease_next("w").await?.unwrap().1;
+        store
+            .complete_item(old.id, ItemStatus::Failed, 1, "old", None)
+            .await?;
+        let a = store.create_job(&job(), [item("a1"), item("a2")]).await?;
+        assert_ne!(a, history);
+        let a1 = store.lease_next("w").await?.unwrap().1;
+        let mut second = job();
+        second.logical_id = "other".into();
+        assert!(
+            matches!(store.create_job(&second,[item("bad")]).await,Err(StoreError::ActiveRunConflict(id)) if id==a)
+        );
+        second.results_root = "/other/results".into();
+        let b = store.create_job(&second, [item("b1")]).await?;
+        assert!(
+            matches!(store.create_job(&job(),[item("bad")]).await,Err(StoreError::ActiveRunConflict(id)) if id==a)
+        );
+        let target = store.active_job_by_logical_id("other").await?.unwrap();
+        assert_eq!(target.id, b);
+        store.insert_items(target.id, [item("b2")]).await?;
+        let runs = store.status().await?.runs;
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.run_id, r.pending, r.leased, r.failed))
+                .collect::<Vec<_>>(),
+            [(a, 1, 1, 0), (b, 2, 0, 0)]
+        );
+        drop(store);
+        let mut store = Store::open(&db).await?;
+        assert_eq!(store.resume_leased().await?, 1);
+        let b1 = store.lease_next("w1").await?.unwrap().1;
+        assert_eq!(b1.job_id, b);
+        let again = store.lease_next("w2").await?.unwrap().1;
+        assert_eq!(again.id, a1.id);
+        store.requeue_item(again.id).await?;
+        let b2 = store.lease_next("w1").await?.unwrap().1;
+        assert_eq!(b2.job_id, b);
+        for id in [b1.id, b2.id] {
+            store
+                .complete_item(id, ItemStatus::Done, 0, "", None)
+                .await?;
+        }
+        assert_eq!(store.status().await?.runs.len(), 1);
+        for _ in 0..2 {
+            let item = store.lease_next("w2").await?.unwrap().1;
+            store
+                .complete_item(item.id, ItemStatus::Done, 0, "", None)
+                .await?;
+        }
+        let runs = store.status().await?.runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (runs[0].run_id, runs[0].done, runs[0].state.as_str()),
+            (a, 2, "completed")
+        );
+        assert_eq!(store.error_run(None).await?.unwrap().0, a);
+        let kapella_job_info::ErrorReport::FeedOpened(scope) = store
+            .errors(kapella_job_info::ErrorQuery::OpenFeed(None))
+            .await?
+        else {
+            panic!()
+        };
+        assert_eq!(scope.initial_runs, [a]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn result_conflicts_roll_back_start_and_add() -> Result<()> {
         let mut store = database().await?;
         assert!(matches!(
@@ -1227,7 +1356,7 @@ mod tests {
             store.insert_items(id, [item("y.off"), item("x.stl")]).await,
             Err(StoreError::ResultCollision { .. })
         ));
-        assert_eq!(store.status().await?.pending, 1);
+        assert_eq!(store.status().await?.runs[0].pending, 1);
         assert_eq!(store.insert_items(id, [item("x.off")]).await?, 0);
         Ok(())
     }

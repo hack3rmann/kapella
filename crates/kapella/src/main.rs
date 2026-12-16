@@ -179,24 +179,11 @@ async fn run() -> miette::Result<()> {
         IpcResponse::Ok { message } => {
             writeln!(io::stdout().lock(), "{message}").into_diagnostic()?;
         }
-        IpcResponse::Status {
-            pending,
-            leased,
-            done,
-            failed,
-            active_job,
-            run_id,
-            workers,
-        } => {
-            let status = serde_json::json!({
-                "active_job": active_job,
-                "run_id": run_id,
-                "workers": workers,
-                "pending": pending,
-                "leased": leased,
-                "done": done,
-                "failed": failed,
-            });
+        IpcResponse::Status { runs, workers, .. } => {
+            let runs = runs.ok_or_else(|| {
+                miette::miette!("update kapellmeister to display per-run progress")
+            })?;
+            let status = serde_json::json!({"runs": runs, "workers": workers});
             let mut out = io::stdout().lock();
             serde_json::to_writer_pretty(&mut out, &status)
                 .into_diagnostic()
