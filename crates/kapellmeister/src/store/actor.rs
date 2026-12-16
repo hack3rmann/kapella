@@ -60,6 +60,10 @@ where
 
 #[derive(Debug)]
 pub enum StoreCmd {
+    Errors {
+        corr: u64,
+        query: kapella_job_info::ErrorQuery,
+    },
     Control {
         corr: u64,
         name: String,
@@ -85,6 +89,10 @@ pub enum StoreCmd {
 
 #[derive(Debug)]
 pub enum StoreReply {
+    Errors {
+        corr: u64,
+        result: Result<kapella_job_info::ErrorReport, StoreError>,
+    },
     WorkerRequested {
         corr: u64,
         name: String,
@@ -105,6 +113,7 @@ impl StoreReply {
         match self {
             Self::WorkerRequested { corr, .. }
             | Self::Message { corr, .. }
+            | Self::Errors { corr, .. }
             | Self::Status { corr, .. } => *corr,
         }
     }
@@ -225,6 +234,12 @@ async fn handle_cmd(
                 .send_async(StoreReply::Message { corr, result })
                 .await;
         }
+        StoreCmd::Errors { corr, query } => {
+            let result = store.errors(query).await;
+            _ = reply_tx
+                .send_async(StoreReply::Errors { corr, result })
+                .await;
+        }
         StoreCmd::Status { corr } => {
             let result = store.status().await;
             _ = reply_tx
@@ -281,7 +296,7 @@ async fn handle_result(
                 return Ok(());
             } // Closing reply ends the obsolete data connection.
             let work = if store.available(session).await? {
-                store.lease_next().await?
+                store.lease_next(&name).await?
             } else {
                 None
             };

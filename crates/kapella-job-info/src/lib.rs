@@ -53,6 +53,7 @@ pub enum IpcRequest {
         patterns: Vec<String>,
     },
     Status,
+    Errors(ErrorQuery),
     RebuildEnv {
         id: String,
     },
@@ -90,8 +91,47 @@ pub enum WorkerState {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ErrorQuery {
+    Run(Option<i64>),
+    Item(i64),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ErrorGroup {
+    pub reason: String,
+    pub count: i64,
+    pub example: i64,
+    pub workers: Vec<Option<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunErrors {
+    pub run_id: i64,
+    pub job: String,
+    pub completed: bool,
+    pub done: i64,
+    pub failed: i64,
+    pub groups: Vec<ErrorGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ErrorReport {
+    NoRuns,
+    Run(RunErrors),
+    Item {
+        item_id: i64,
+        run_id: i64,
+        path: PathBuf,
+        worker: Option<String>,
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IpcResponse {
+    Errors(ErrorReport),
     WorkerRequested {
         name: String,
         decision: WorkerDecision,
@@ -105,6 +145,8 @@ pub enum IpcResponse {
         done: u64,
         failed: u64,
         active_job: Option<String>,
+        #[serde(default)]
+        run_id: Option<i64>,
         #[serde(default)]
         workers: Vec<WorkerStatus>,
     },

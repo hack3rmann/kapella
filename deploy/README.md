@@ -21,10 +21,10 @@ sudo setfacl -m d:u::rwx,d:u:kapellmeister:rwx,d:g::r-x,d:m::rwx,d:o::--- /srv/k
 
 Инструкция подходит для рабочего компьютера с Ubuntu 24.04 или 26.04 (amd64). У администратора узнайте адрес мастера с портом (обычно 4700) и получите публичный ключ мастера `master.pub` по доверенному каналу.
 
-**На рабочем компьютере.** Скачайте [пакет воркера 0.1.0-4](https://github.com/hack3rmann/kapella/releases/download/v0.1.0-pre.4/kapella-worker_0.1.0-4_amd64.deb). Откройте терминал в каталоге со скачанным файлом и выполните:
+**На рабочем компьютере.** Скачайте [пакет воркера 0.1.0-5](https://github.com/hack3rmann/kapella/releases/download/v0.1.0-pre.5/kapella-worker_0.1.0-5_amd64.deb). Откройте терминал в каталоге со скачанным файлом и выполните:
 
 ```bash
-sudo apt install ./kapella-worker_0.1.0-4_amd64.deb
+sudo apt install ./kapella-worker_0.1.0-5_amd64.deb
 read -rp 'Адрес мастера (IP:порт): ' MASTER_ADDR
 sudo kapella worker init --master "$MASTER_ADDR" > worker.pub
 ```

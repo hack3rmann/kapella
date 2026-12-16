@@ -1,8 +1,9 @@
 mod enroll;
+mod errors;
 use cbor2::async_io::tokio::{read_value, write_value};
 use clap::{Parser, Subcommand};
 use display_error_chain::ErrorChainExt as _;
-use kapella_job_info::{IpcRequest, IpcResponse};
+use kapella_job_info::{ErrorQuery, IpcRequest, IpcResponse};
 use kapella_runtime_dir::runtime_dir;
 use std::{
     io,
@@ -43,6 +44,7 @@ async fn main() {
     } else {
         SYSTEM_SOCKET
     };
+    let follow = matches!(args.command, ArgCommand::Errors { follow: true, .. });
     let request = match args.command {
         ArgCommand::Master {
             command: MasterAction::Init,
@@ -78,6 +80,9 @@ async fn main() {
                 duration,
             }
         }
+        ArgCommand::Errors { item, run, .. } => {
+            IpcRequest::Errors(item.map_or(ErrorQuery::Run(run), ErrorQuery::Item))
+        }
         ArgCommand::Status => IpcRequest::Status,
     };
 
@@ -101,6 +106,9 @@ async fn main() {
     });
 
     match response {
+        IpcResponse::Errors(report) => errors::show(&mut ipc, report, follow)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.chain())),
         IpcResponse::WorkerRequested { name, decision } => {
             let confirm = async {
                 loop {
@@ -139,10 +147,12 @@ async fn main() {
             done,
             failed,
             active_job,
+            run_id,
             workers,
         } => {
             let status = serde_json::json!({
                 "active_job": active_job,
+                "run_id": run_id,
                 "workers": workers,
                 "pending": pending,
                 "leased": leased,
@@ -204,6 +214,18 @@ enum ArgCommand {
         id: String,
         /// Absolute dataset patterns or patterns relative to the job directory
         patterns: Vec<String>,
+    },
+    /// Show grouped failures for the active or last completed run
+    Errors {
+        /// Select a specific run
+        #[arg(long)]
+        run: Option<i64>,
+        /// Show one failed task and its full saved stderr
+        #[arg(long, conflicts_with_all = ["run", "follow"])]
+        item: Option<i64>,
+        /// Update until the selected run finishes
+        #[arg(long)]
+        follow: bool,
     },
     /// Show queue status
     Status,

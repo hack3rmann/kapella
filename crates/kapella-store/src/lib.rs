@@ -1,3 +1,5 @@
+mod errors;
+
 use kapella_job_info::{WorkerDecision, WorkerState, WorkerStatus};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteRow};
@@ -45,6 +47,12 @@ pub enum StoreError {
     UnknownItemStatus(String),
     #[error("complete_item status must be done or failed")]
     InvalidCompleteStatus,
+    #[error("неизвестный запуск {0}")]
+    UnknownRun(i64),
+    #[error("неизвестная задача {0}")]
+    UnknownItem(i64),
+    #[error("задача {0} имеет статус {1}")]
+    ItemNotFailed(i64, String),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -156,6 +164,7 @@ pub struct StatusCounts {
     pub leased: u64,
     pub done: u64,
     pub failed: u64,
+    pub run_id: Option<i64>,
     pub active_job: Option<String>,
     pub workers: Vec<WorkerStatus>,
 }
@@ -259,6 +268,7 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
+        errors::migrate(&mut tx).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS items_status_idx ON items(status);")
             .execute(&mut *tx)
             .await?;
@@ -305,12 +315,13 @@ impl Store {
         sqlx::query("UPDATE workers SET session=NULL, item_id=NULL, started_at=NULL")
             .execute(&mut self.conn)
             .await?;
-        let result =
-            sqlx::query("UPDATE items SET status = ?1, leased_at = NULL WHERE status = ?2")
-                .bind(ItemStatus::Pending.as_str())
-                .bind(ItemStatus::Leased.as_str())
-                .execute(&mut self.conn)
-                .await?;
+        let result = sqlx::query(
+            "UPDATE items SET status = ?1, leased_at = NULL, worker_name = NULL WHERE status = ?2",
+        )
+        .bind(ItemStatus::Pending.as_str())
+        .bind(ItemStatus::Leased.as_str())
+        .execute(&mut self.conn)
+        .await?;
         Ok(result.rows_affected())
     }
 
@@ -474,7 +485,7 @@ impl Store {
         Ok(inserted)
     }
 
-    pub async fn lease_next(&mut self) -> Result<Option<(JobRecord, ItemRecord)>> {
+    pub async fn lease_next(&mut self, worker: &str) -> Result<Option<(JobRecord, ItemRecord)>> {
         let row = sqlx::query(
             "SELECT id, job_id, path, rel_path, status FROM items WHERE status = ?1 ORDER BY id ASC LIMIT 1",
         )
@@ -498,11 +509,12 @@ impl Store {
         };
 
         let now = now_secs();
-        sqlx::query("UPDATE items SET status = ?1, leased_at = ?2 WHERE id = ?3 AND status = ?4")
+        sqlx::query("UPDATE items SET status = ?1, leased_at = ?2, worker_name = ?5 WHERE id = ?3 AND status = ?4")
             .bind(ItemStatus::Leased.as_str())
             .bind(now)
             .bind(item.id)
             .bind(ItemStatus::Pending.as_str())
+            .bind(worker)
             .execute(&mut self.conn)
             .await?;
         item.status = ItemStatus::Leased;
@@ -518,7 +530,7 @@ impl Store {
     }
 
     pub async fn requeue_item(&mut self, item_id: i64) -> Result<()> {
-        sqlx::query("UPDATE items SET status = ?1, leased_at = NULL WHERE id = ?2 AND status = ?3")
+        sqlx::query("UPDATE items SET status = ?1, leased_at = NULL, worker_name = NULL WHERE id = ?2 AND status = ?3")
             .bind(ItemStatus::Pending.as_str())
             .bind(item_id)
             .bind(ItemStatus::Leased.as_str())
@@ -539,11 +551,12 @@ impl Store {
             return Err(StoreError::InvalidCompleteStatus);
         }
 
+        let mut tx = self.conn.begin().await?;
         let now = now_secs();
         sqlx::query(
             r#"
             UPDATE items
-            SET status = ?1, exit_code = ?2, stderr = ?3, result_dir = ?4, finished_at = ?5
+            SET status = ?1, exit_code = ?2, stderr = ?3, result_dir = ?4, finished_at = ?5, failure_reason = ?7
             WHERE id = ?6
             "#,
         )
@@ -553,12 +566,13 @@ impl Store {
         .bind(result_dir.map(|path| path.to_string_lossy().into_owned()))
         .bind(now)
         .bind(item_id)
-        .execute(&mut self.conn)
+        .bind((status == ItemStatus::Failed).then(|| errors::failure_reason(stderr, Some(exit_code))))
+        .execute(&mut *tx)
         .await?;
 
         let job_id: Option<i64> = sqlx::query("SELECT job_id FROM items WHERE id = ?1")
             .bind(item_id)
-            .fetch_optional(&mut self.conn)
+            .fetch_optional(&mut *tx)
             .await?
             .map(|row| row.try_get(0))
             .transpose()?;
@@ -570,7 +584,7 @@ impl Store {
             .bind(job_id)
             .bind(ItemStatus::Pending.as_str())
             .bind(ItemStatus::Leased.as_str())
-            .fetch_one(&mut self.conn)
+            .fetch_one(&mut *tx)
             .await?
             .try_get("count")?;
 
@@ -578,11 +592,12 @@ impl Store {
                 sqlx::query("UPDATE jobs SET status = ?1 WHERE id = ?2")
                     .bind(JobStatus::Completed.as_str())
                     .bind(job_id)
-                    .execute(&mut self.conn)
+                    .execute(&mut *tx)
                     .await?;
             }
         }
 
+        tx.commit().await?;
         Ok(())
     }
 
@@ -704,7 +719,10 @@ impl Store {
             }
         }
 
-        counts.active_job = self.active_job().await?.map(|job| job.logical_id);
+        if let Some((id, job, status)) = self.error_run(None).await? {
+            counts.run_id = Some(id);
+            counts.active_job = (status == "active").then_some(job);
+        }
         let rows = sqlx::query(
             "SELECT w.name, w.ip, w.session, w.item_id, w.started_at, i.path, j.logical_id, c.desired,c.applied
              FROM workers w LEFT JOIN items i ON i.id=w.item_id
@@ -831,6 +849,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn historical_errors_and_reassigned_items() -> Result<()> {
+        use kapella_job_info::{ErrorQuery, ErrorReport};
+        let mut store = database().await?;
+        assert_eq!(
+            store.errors(ErrorQuery::Run(None)).await?,
+            ErrorReport::NoRuns
+        );
+        let run = store
+            .create_job(&job(), [item("a.off"), item("b.off")])
+            .await?;
+        let (_, first) = store.lease_next("old").await?.unwrap();
+        let log = "env setup failed: Клонирование в «repo»...\nHost key verification failed.\r\n";
+        store
+            .complete_item(first.id, ItemStatus::Failed, 128, log, None)
+            .await?;
+        sqlx::query("DROP INDEX items_run_errors")
+            .execute(&mut store.conn)
+            .await?;
+        for statement in [
+            "ALTER TABLE items DROP COLUMN worker_name",
+            "ALTER TABLE items DROP COLUMN failure_reason",
+        ] {
+            sqlx::query(statement).execute(&mut store.conn).await?;
+        }
+        store.migrate().await?;
+        let (_, second) = store.lease_next("original").await?.unwrap();
+        store.requeue_item(second.id).await?;
+        store.lease_next("replacement").await?;
+        store
+            .complete_item(second.id, ItemStatus::Failed, 128, log, None)
+            .await?;
+        store.migrate().await?;
+        assert_eq!(store.status().await?.run_id, Some(run));
+        let next = store.create_job(&job(), [item("c.off")]).await?;
+        assert_eq!(store.status().await?.run_id, Some(next));
+        let ErrorReport::Run(report) = store.errors(ErrorQuery::Run(Some(run))).await? else {
+            panic!()
+        };
+        assert!(report.completed);
+        assert_eq!((report.done, report.failed), (0, 2));
+        let group = &report.groups[0];
+        assert_eq!((group.count, group.example), (2, first.id));
+        assert_eq!(group.reason, "git clone: Host key verification failed");
+        assert_eq!(group.workers, [None, Some("replacement".to_owned())]);
+        let ErrorReport::Item {
+            stderr,
+            worker,
+            exit_code,
+            ..
+        } = store.errors(ErrorQuery::Item(first.id)).await?
+        else {
+            panic!()
+        };
+        assert_eq!(stderr, log);
+        assert_eq!(worker, None);
+        assert_eq!(exit_code, Some(128));
+        let ErrorReport::Run(active) = store.errors(ErrorQuery::Run(None)).await? else {
+            panic!()
+        };
+        assert_eq!(active.run_id, next);
+        assert!(active.groups.is_empty());
+        assert!(!active.completed);
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_and_output_errors() {
+        assert_eq!(
+            errors::failure_reason(
+                "Cloning into 'repo'...\nfile.cpp:43: internal compiler error: Segmentation fault",
+                Some(2)
+            ),
+            "GCC: internal compiler error: Segmentation fault"
+        );
+        assert_eq!(
+            errors::failure_reason(
+                "warning\nfailed to unpack outputs in /foo/bar: Permission denied",
+                Some(0)
+            ),
+            "failed to unpack outputs: Permission denied"
+        );
+    }
+
+    #[tokio::test]
     async fn migration_requires_drained_legacy_jobs_and_preserves_history() -> Result<()> {
         let mut store = database().await?;
         let old = store.create_job(&job(), [item("old.off")]).await?;
@@ -844,7 +946,7 @@ mod tests {
             store.migrate().await,
             Err(StoreError::UnfinishedLegacyJob)
         ));
-        let (_, legacy_item) = store.lease_next().await?.unwrap();
+        let (_, legacy_item) = store.lease_next("worker").await?.unwrap();
         assert!(matches!(
             store.migrate().await,
             Err(StoreError::UnfinishedLegacyJob)
@@ -867,10 +969,10 @@ mod tests {
         let mut new_job = job();
         new_job.env_setup = "mkdir -p bin\nprintf ok > bin/ready".into();
         store.create_job(&new_job, [item("new.off")]).await?;
-        let (_, leased) = store.lease_next().await?.unwrap();
+        let (_, leased) = store.lease_next("worker").await?.unwrap();
         store.migrate().await?;
         assert_eq!(store.resume_leased().await?, 1);
-        let (resumed_job, resumed_item) = store.lease_next().await?.unwrap();
+        let (resumed_job, resumed_item) = store.lease_next("worker").await?.unwrap();
         assert_eq!(resumed_item.id, leased.id);
         assert_eq!(resumed_job.env_setup, new_job.env_setup);
         Ok(())
