@@ -18,12 +18,7 @@ use std::{
 use tar::{Archive, Builder};
 use thiserror::Error;
 use tokio::{
-    fs, join,
-    net::UnixStream,
-    process::Command,
-    select,
-    signal::unix::SignalKind,
-    task::{JoinError, JoinHandle},
+    fs, join, net::UnixStream, process::Command, select, signal::unix::SignalKind, task::JoinError,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -40,6 +35,12 @@ enum WorkerError {
     Join(#[from] JoinError),
     #[error("invalid environment marker")]
     EnvMarker(#[from] serde_json::Error),
+    #[error("cannot create staging directory {}", path.display())]
+    Staging {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("empty input archive")]
     EmptyArchive,
     #[error("env setup failed: {stderr}")]
@@ -93,39 +94,47 @@ async fn main() {
 
     let args = Args::parse();
     let cancel = CancellationToken::new();
-    let task = tokio::spawn({
+    let mut task = tokio::spawn({
         let cancel = cancel.child_token();
         async move {
             if let Some(Role::Runner { env_root }) = args.role {
                 let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
                 let socket = std::os::unix::net::UnixStream::from(fd);
                 socket.set_nonblocking(true)?;
-                run_session(
+                return run_session(
                     cancel,
                     UnixStream::from_std(socket)?,
                     std::path::absolute(env_root)?,
                 )
                 .await;
-                return Ok(());
             }
             let key = args
                 .worker_key
                 .ok_or_else(|| io::Error::other("missing --worker-key"))?;
             control::run(cancel, key, args.host_key, args.master, args.runner_socket).await?;
-            Ok::<_, io::Error>(())
+            Ok::<_, WorkerError>(())
         }
     });
-    let outcome = wait_main(cancel, task)
-        .await
-        .map_err(io::Error::other)
-        .and_then(|r| r);
+    let outcome = select! {
+        result = &mut task => result.map_err(WorkerError::from).and_then(|r| r),
+        signal = signals() => {
+            cancel.cancel();
+            let result = task.await;
+            signal.map_err(WorkerError::from)
+                .and(result.map_err(WorkerError::from).and_then(|r| r))
+        }
+    };
     if let Err(error) = outcome {
         error!(error = %error.chain(), "musikant failed");
         std::process::exit(1);
     }
 }
 
-async fn run_session(cancel: CancellationToken, mut socket: UnixStream, env_root: PathBuf) {
+async fn run_session(
+    cancel: CancellationToken,
+    mut socket: UnixStream,
+    env_root: PathBuf,
+) -> Result<(), WorkerError> {
     loop {
         let job = select! {
             _ = cancel.cancelled() => break,
@@ -136,7 +145,7 @@ async fn run_session(cancel: CancellationToken, mut socket: UnixStream, env_root
             Ok(job) => job,
             Err(cbor2::de::Error::Io(error)) if error.kind() == ErrorKind::ConnectionReset => break,
             Err(cbor2::de::Error::Io(error)) if error.kind() == ErrorKind::UnexpectedEof => break,
-            Err(error) => panic!("failed to read job: {}", error.chain()),
+            Err(error) => return Err(error.into()),
         };
 
         info!(job_id = job.id.get(), command = %job.command.0, "new request");
@@ -144,17 +153,19 @@ async fn run_session(cancel: CancellationToken, mut socket: UnixStream, env_root
         let staging = std::env::var_os("KAPELLA_RUNNER_STAGING")
             .map(PathBuf::from)
             .unwrap_or_else(|| staging_dir().to_owned());
-        if let Err(error) = tokio::fs::create_dir_all(&staging).await {
-            panic!("failed to create staging dir: {}", error.chain());
-        }
+        tokio::fs::create_dir_all(&staging)
+            .await
+            .map_err(|source| WorkerError::Staging {
+                path: staging.clone(),
+                source,
+            })?;
 
         let input_archive = staging.join(format!("mu-{}-in.tar.gz", job.id.get()));
         let output_archive = staging.join(format!("mu-{}-out.tar.gz", job.id.get()));
         let workdir = staging.join(format!("mu-{}-work", job.id.get()));
 
         if let Err(error) = stream_to_file(&mut socket, &input_archive, job.archive_len).await {
-            error!(error = %error.chain(), "failed to receive archive");
-            break;
+            return Err(error.into());
         }
 
         let result = match run_job(&job, &env_root, &input_archive, &output_archive, &workdir).await
@@ -190,11 +201,9 @@ async fn run_session(cancel: CancellationToken, mut socket: UnixStream, env_root
             fs::remove_dir_all(&workdir),
         );
 
-        if let Err(error) = write_result {
-            error!(error = %error.chain(), "failed to write result");
-            break;
-        }
+        write_result?;
     }
+    Ok(())
 }
 
 async fn run_job(
@@ -241,7 +250,7 @@ async fn run_job(
     command.env("PATH", format!("{}:{path}", env_dir.join("bin").display()));
 
     let output = command.output().await?;
-    let exit_code = output.status.code().unwrap_or_default();
+    let exit_code = output.status.code().unwrap_or(-1);
     let stdout = cap_log(output.stdout);
     let mut stderr = cap_log(output.stderr);
 
@@ -339,36 +348,18 @@ fn pack_outputs(root: &Path, relative_paths: &[String], archive_path: &Path) -> 
     Ok(std::fs::metadata(archive_path)?.len())
 }
 
-async fn wait_main<T>(cancel: CancellationToken, mut join: JoinHandle<T>) -> Result<T, JoinError> {
-    let mut enable_stop_signal = true;
-
-    loop {
-        select! {
-            result = &mut join => {
-                info!("the daemon has finished");
-                break result;
-            }
-            signal = signals(), if enable_stop_signal => {
-                info!(?signal, "got stop signal, shutting down the daemon");
-                cancel.cancel();
-                enable_stop_signal = false;
-            }
-        }
-    }
-}
-
-async fn signals() -> SignalKind {
+async fn signals() -> io::Result<SignalKind> {
     use tokio::signal::unix::signal;
 
-    let mut int = signal(SignalKind::interrupt()).unwrap();
-    let mut quit = signal(SignalKind::quit()).unwrap();
-    let mut hup = signal(SignalKind::hangup()).unwrap();
-    let mut term = signal(SignalKind::terminate()).unwrap();
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut quit = signal(SignalKind::quit())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
 
-    select! {
+    Ok(select! {
         _ = int.recv() => SignalKind::interrupt(),
         _ = quit.recv() => SignalKind::quit(),
         _ = hup.recv() => SignalKind::hangup(),
         _ = term.recv() => SignalKind::terminate(),
-    }
+    })
 }

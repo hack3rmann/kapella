@@ -1,7 +1,7 @@
 use comfy_table::{Attribute, Cell, Color, ContentArrangement, Table, presets::UTF8_NO_BORDERS};
 use crossterm::style::Stylize;
 use kapella_job_info::{ErrorGroup, ErrorReport, RunErrors};
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 
 const UNKNOWN: &str = "unknown";
 
@@ -36,7 +36,7 @@ fn error_table<'a>(groups: impl Iterator<Item = &'a ErrorGroup>, width: u16, col
     table
 }
 
-fn summary(run: &RunErrors) {
+fn summary(run: &RunErrors) -> io::Result<()> {
     let color = io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none()
         && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
@@ -50,13 +50,15 @@ fn summary(run: &RunErrors) {
     if color && run.failed > 0 {
         failed_label = failed_label.red().bold();
     }
-    println!(
+    writeln!(
+        io::stdout().lock(),
         "{} · run {} · {done_label} · {failed_label}",
-        run.job, run.run_id
-    );
+        run.job,
+        run.run_id
+    )?;
     if run.groups.is_empty() {
-        println!("No errors");
-        return;
+        writeln!(io::stdout().lock(), "No errors")?;
+        return Ok(());
     }
     let width = rustix::termios::tcgetwinsize(io::stdout())
         .ok()
@@ -65,14 +67,15 @@ fn summary(run: &RunErrors) {
         .unwrap_or(100);
     let table = error_table(run.groups.iter(), width, color);
     if !table.is_empty() {
-        println!("{table}");
+        writeln!(io::stdout().lock(), "{table}")?;
     }
+    Ok(())
 }
 
 pub fn show(report: ErrorReport) -> io::Result<()> {
     match report {
         ErrorReport::NoRuns => {
-            println!("No runs yet");
+            writeln!(io::stdout().lock(), "No runs yet")?;
         }
         ErrorReport::Item {
             item_id,
@@ -82,15 +85,16 @@ pub fn show(report: ErrorReport) -> io::Result<()> {
             exit_code,
             stderr,
         } => {
-            println!(
+            writeln!(
+                io::stdout().lock(),
                 "Item {item_id} · run {run_id}\nInput: {}\nWorker: {}\nExit code: {}\nstderr:",
                 path.display(),
                 worker.as_deref().unwrap_or(UNKNOWN),
                 exit_code.map_or_else(|| UNKNOWN.into(), |v| v.to_string())
-            );
-            print!("{stderr}");
+            )?;
+            write!(io::stdout().lock(), "{stderr}")?;
         }
-        ErrorReport::Run(run) => summary(&run),
+        ErrorReport::Run(run) => summary(&run)?,
         _ => return Err(io::Error::other("unexpected interactive report")),
     }
     Ok(())

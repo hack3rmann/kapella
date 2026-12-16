@@ -1,3 +1,4 @@
+use miette::{IntoDiagnostic, WrapErr};
 use std::{collections::HashMap, io, time::Duration};
 
 use cbor2::async_io::tokio::{read_value, write_value};
@@ -378,19 +379,32 @@ fn rows(
     }
 }
 
-async fn exchange(ipc: &mut UnixStream, query: &ErrorQuery) -> io::Result<ErrorReport> {
+async fn exchange(ipc: &mut UnixStream, query: &ErrorQuery) -> miette::Result<ErrorReport> {
     write_value(&mut *ipc, &IpcRequest::Errors(query.clone()))
         .await
-        .map_err(io::Error::other)?;
-    match read_value(ipc).await.map_err(io::Error::other)? {
+        .into_diagnostic()
+        .wrap_err("cannot send IPC request")?;
+    match read_value(ipc)
+        .await
+        .into_diagnostic()
+        .wrap_err("cannot read IPC response")?
+    {
         IpcResponse::Errors(report) => Ok(report),
-        IpcResponse::Err { message } => Err(io::Error::other(message)),
-        _ => Err(io::Error::other("unexpected IPC response")),
+        IpcResponse::Err {
+            message,
+            diagnostic,
+        } => Err(crate::diagnostic::remote(message, diagnostic)),
+        _ => Err(miette::miette!("unexpected IPC response")),
     }
 }
 
-pub async fn run(mut ipc: UnixStream, open: ErrorQuery) -> io::Result<()> {
-    let mut terminal = ratatui::try_init()?;
+pub async fn run(mut ipc: UnixStream, open: ErrorQuery) -> miette::Result<()> {
+    let mut terminal = ratatui::try_init()
+        .inspect_err(|_| {
+            let _ = ratatui::try_restore();
+        })
+        .into_diagnostic()
+        .wrap_err("cannot initialize the terminal")?;
     let result = async {
         let (send, mut queries) = mpsc::channel::<ErrorQuery>(1);
         let (respond, mut replies) = mpsc::channel(1);
@@ -404,28 +418,28 @@ pub async fn run(mut ipc: UnixStream, open: ErrorQuery) -> io::Result<()> {
             Ok(())
         };
         tokio::pin!(client);
-        send.try_send(open).map_err(io::Error::other)?;
+        send.try_send(open).into_diagnostic()?;
         let mut busy = true;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut events = EventStream::new();
         let mut app = Browser::default();
         loop {
-            terminal.draw(|f| app.draw(f))?;
+            terminal.draw(|f| app.draw(f)).into_diagnostic()?;
             if !busy && let Some(query) = app.next_query() {
-                send.try_send(query).map_err(io::Error::other)?;
+                send.try_send(query).into_diagnostic()?;
                 busy = true;
             }
             tokio::select! {
                 result = &mut client => return result,
-                event = events.next() => match event.transpose()? {
+                event = events.next() => match event.transpose().into_diagnostic()? {
                     Some(Event::Key(key)) if !app.key(key) => break,
                     None => break,
                     _ => {}
                 },
                 Some((query, report)) = replies.recv() => {
                     busy = false;
-                    app.receive(query, report)?;
+                    app.receive(query, report).into_diagnostic()?;
                 }
                 _ = tick.tick() => app.poll = true,
 
@@ -434,7 +448,7 @@ pub async fn run(mut ipc: UnixStream, open: ErrorQuery) -> io::Result<()> {
         Ok(())
     }
     .await;
-    result.and(ratatui::try_restore())
+    result.and(ratatui::try_restore().into_diagnostic())
 }
 
 #[cfg(test)]

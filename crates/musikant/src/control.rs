@@ -86,9 +86,7 @@ async fn handle_operator(mut client: UnixStream, tx: mpsc::Sender<Update>) -> io
         Ok(message) => IpcResponse::Ok {
             message: message.into(),
         },
-        Err(error) => IpcResponse::Err {
-            message: error.chain().to_string(),
-        },
+        Err(error) => IpcResponse::error(&error, None),
     };
     write_value(&mut client, &response)
         .await
@@ -99,8 +97,8 @@ async fn operator(socket: UnixListener, tx: mpsc::Sender<Update>) -> io::Result<
     let mut clients: JoinSet<io::Result<()>> = JoinSet::new();
     loop {
         tokio::select! {
-            result = clients.join_next(), if !clients.is_empty() => {
-                if let Some(Ok(Err(error))) = result {
+            Some(result) = clients.join_next(), if !clients.is_empty() => {
+                if let Err(error) = result.map_err(io::Error::other).and_then(|r| r) {
                     warn!(error = %error.chain(), "worker IPC failed");
                 }
             }
@@ -214,10 +212,13 @@ async fn persist(path: &Path, decision: WorkerDecision) -> io::Result<()> {
     fs::write(&next, serde_json::to_vec(&decision)?).await?;
     fs::File::open(&next).await?.sync_all().await?;
     fs::rename(next, path).await?;
-    fs::File::open(path.parent().unwrap())
-        .await?
-        .sync_all()
-        .await
+    fs::File::open(
+        path.parent()
+            .ok_or_else(|| io::Error::other("missing worker state directory"))?,
+    )
+    .await?
+    .sync_all()
+    .await
 }
 
 pub async fn run(
@@ -233,7 +234,7 @@ pub async fn run(
         .map_err(io::Error::other)?;
     let worker_key = PrivateKeyWithHashAlg::new(Arc::new(private), None);
     let state = kapella_runtime_dir::data_dir().join("worker-decision.json");
-    fs::create_dir_all(state.parent().unwrap()).await?;
+    fs::create_dir_all(kapella_runtime_dir::data_dir()).await?;
     let mut decision: WorkerDecision = match fs::read(&state).await {
         Ok(data) => serde_json::from_slice(&data)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => WorkerDecision::default(),
@@ -296,9 +297,9 @@ pub async fn run(
         }
         tokio::select! {
             _=cancel.cancelled()=>break,
-            result=background.join_next()=>return result.unwrap().map_err(io::Error::other)?,
-            result=data.join_next(),if !data.is_empty()=>{
-                if let Some(Ok(Err(e)))=result {warn!(error=%e.chain(),"worker data disconnected");}
+            Some(result)=background.join_next()=>return result.map_err(io::Error::other)?,
+            Some(result)=data.join_next(),if !data.is_empty()=>{
+                if let Err(e) = result.map_err(io::Error::other)? {warn!(error=%e.chain(),"worker data disconnected");}
                 retry=tokio::time::Instant::now()+Duration::from_secs(1);
             }
             Some(Update{decision:next,reply})=requests.recv()=>{

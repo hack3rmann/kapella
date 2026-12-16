@@ -1,5 +1,4 @@
 use crate::store::actor::StoreReply;
-use display_error_chain::ErrorChainExt as _;
 use flume::{Receiver, Sender};
 use std::{
     collections::HashMap,
@@ -76,14 +75,12 @@ impl DemuxClient {
     }
 
     /// Register waiter before sending the matching StoreCmd.
-    pub async fn register(&self, corr: u64) -> Receiver<StoreReply> {
-        let (tx, rx) = flume::bounded(0);
+    pub async fn register(&self, corr: u64) -> std::io::Result<Receiver<StoreReply>> {
+        let (tx, rx) = flume::bounded(1);
         self.register_tx
             .send_async(DemuxRequest::Register { corr, reply: tx })
             .await
-            .unwrap_or_else(|error| {
-                panic!("failed to register reply waiter: {}", error.chain());
-            });
-        rx
+            .map_err(|_| std::io::Error::other("store reply dispatcher stopped"))?;
+        Ok(rx)
     }
 }

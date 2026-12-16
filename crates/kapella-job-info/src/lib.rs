@@ -190,7 +190,36 @@ pub enum IpcResponse {
     },
     Err {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostic: Option<IpcDiagnostic>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IpcDiagnostic {
+    pub summary: String,
+    pub causes: Vec<String>,
+    pub help: Option<String>,
+}
+
+impl IpcResponse {
+    pub fn error(error: &impl std::error::Error, help: Option<&str>) -> Self {
+        use display_error_chain::ErrorChainExt;
+        let mut causes = Vec::new();
+        let mut next = error.source();
+        while let Some(cause) = next {
+            causes.push(cause.to_string());
+            next = cause.source();
+        }
+        Self::Err {
+            message: error.chain().to_string(),
+            diagnostic: Some(IpcDiagnostic {
+                summary: error.to_string(),
+                causes,
+                help: help.map(str::to_owned),
+            }),
+        }
+    }
 }
 
 /// Last writer wins; coordinator breaks ties between independent clocks.

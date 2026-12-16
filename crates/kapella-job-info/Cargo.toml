@@ -11,3 +11,4 @@ repository.workspace = true
 serde.workspace = true
 kapella-env.workspace = true
 tokio = { workspace = true, features = ["io-util", "fs"] }
+display-error-chain.workspace = true

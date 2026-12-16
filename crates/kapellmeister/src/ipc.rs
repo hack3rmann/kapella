@@ -28,7 +28,21 @@ pub async fn listen(
         match UnixListener::bind(&sock_path) {
             Ok(listener) => break listener,
             Err(err) if err.kind() == ErrorKind::AddrInUse => {
-                warn!(path = %sock_path.display(), "removing socket file");
+                use std::os::unix::fs::FileTypeExt;
+                if !fs::symlink_metadata(&sock_path)
+                    .await?
+                    .file_type()
+                    .is_socket()
+                {
+                    return Err(err);
+                }
+                match UnixStream::connect(&sock_path).await {
+                    Ok(_) => return Err(err),
+                    Err(e) if e.kind() == ErrorKind::ConnectionRefused => (),
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
+                warn!(path = %sock_path.display(), "removing stale socket file");
                 fs::remove_file(&sock_path).await?;
             }
             Err(error) => return Err(error),
@@ -101,7 +115,7 @@ async fn handle_ipc(
         };
 
         let corr = demux.next_corr();
-        let reply_rx = demux.register(corr).await;
+        let reply_rx = demux.register(corr).await?;
         let command = match request {
             IpcRequest::StartJob { job_dir } => StoreCmd::StartJob { corr, job_dir },
             IpcRequest::AddPatterns { id, patterns } => {
@@ -141,9 +155,19 @@ async fn handle_ipc(
             }) => IpcResponse::Ok { message },
             Ok(StoreReply::Message {
                 result: Err(error), ..
-            }) => IpcResponse::Err {
-                message: error.chain().to_string(),
-            },
+            }) => {
+                let help = match &error {
+                    crate::store::actor::JobError::Results { source, .. }
+                        if source.kind() == ErrorKind::PermissionDenied =>
+                    {
+                        Some(
+                            "Grant the kapellmeister service user write and search access to the results directory, or to the job directory if results must be created.",
+                        )
+                    }
+                    _ => None,
+                };
+                IpcResponse::error(&error, help)
+            }
             Ok(StoreReply::Status {
                 result: Ok(status), ..
             }) => IpcResponse::Status {
@@ -160,12 +184,8 @@ async fn handle_ipc(
             })
             | Ok(StoreReply::Status {
                 result: Err(error), ..
-            }) => IpcResponse::Err {
-                message: error.chain().to_string(),
-            },
-            Err(error) => IpcResponse::Err {
-                message: error.chain().to_string(),
-            },
+            }) => IpcResponse::error(&error, None),
+            Err(error) => IpcResponse::error(&error, None),
         };
         let write = select! {
             _ = cancel.cancelled() => return Ok(()),

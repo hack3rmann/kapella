@@ -76,10 +76,11 @@ pub fn master() -> Result<(), Error> {
     let _lock = locked()?;
     let dir = Path::new(CONFIG);
     fs::create_dir_all(dir.join("workers"))?;
-    println!(
+    writeln!(
+        io::stdout().lock(),
         "{}",
         identity(&dir.join("host.key"))?.public_key().to_openssh()?
-    );
+    )?;
     Ok(())
 }
 
@@ -93,12 +94,13 @@ pub fn worker(action: WorkerAction) -> Result<(), Error> {
                 format!("KAPELLA_MASTER={master}\n").as_bytes(),
                 0o600,
             )?;
-            println!(
+            writeln!(
+                io::stdout().lock(),
                 "{}",
                 identity(&dir.join("worker.key"))?
                     .public_key()
                     .to_openssh()?
-            );
+            )?;
         }
         WorkerAction::Authorize { name, key } => {
             if name.is_empty()

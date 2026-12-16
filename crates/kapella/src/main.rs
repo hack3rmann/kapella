@@ -1,11 +1,14 @@
+mod diagnostic;
 mod enroll;
 mod errors;
 mod tui;
 use cbor2::async_io::tokio::{read_value, write_value};
 use clap::{Parser, Subcommand};
-use display_error_chain::ErrorChainExt as _;
 use kapella_job_info::{ErrorQuery, IpcRequest, IpcResponse};
 use kapella_runtime_dir::runtime_dir;
+use miette::{IntoDiagnostic, WrapErr};
+use std::io::{IsTerminal, Write};
+use std::process::ExitCode;
 use std::{
     io,
     net::SocketAddr,
@@ -31,7 +34,25 @@ async fn connect<'a>(
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
+    let _ = miette::set_hook(Box::new(|_| {
+        Box::new(
+            miette::MietteHandlerOpts::new()
+                .force_graphical(true)
+                .color(io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+                .build(),
+        )
+    }));
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(report) => {
+            let _ = writeln!(io::stderr().lock(), "{report:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> miette::Result<()> {
     let args = Args::parse();
 
     let local_worker = matches!(&args.command, ArgCommand::Worker { worker: None, .. });
@@ -56,18 +77,21 @@ async fn main() {
         && !(std::io::IsTerminal::is_terminal(&io::stdin())
             && std::io::IsTerminal::is_terminal(&io::stdout()))
     {
-        panic!("interactive mode requires a terminal; use kapella errors for text output");
+        return Err(miette::miette!(
+            help = "Use kapella errors for text output.",
+            "interactive mode requires a terminal"
+        ));
     }
     let request = match args.command {
         ArgCommand::Master {
             command: MasterAction::Init,
         } => {
-            enroll::master().unwrap_or_else(|e| panic!("{}", e.chain()));
-            return;
+            return enroll::master().into_diagnostic();
         }
         ArgCommand::Start { job } => IpcRequest::StartJob {
             job_dir: std::path::absolute(job)
-                .unwrap_or_else(|e| panic!("job directory: {}", e.chain())),
+                .into_diagnostic()
+                .wrap_err("cannot resolve job directory")?,
         },
         ArgCommand::Add { id, patterns } => IpcRequest::AddPatterns { id, patterns },
         ArgCommand::Env {
@@ -78,16 +102,13 @@ async fn main() {
                 WorkerAction::Suspend { duration } => Some(duration),
                 WorkerAction::Resume => None,
                 local => {
-                    assert!(
-                        worker.is_none() && args.socket.is_none(),
-                        "worker enrollment runs locally"
-                    );
-                    enroll::worker(local).unwrap_or_else(|e| panic!("{}", e.chain()));
-                    return;
+                    if worker.is_some() || args.socket.is_some() {
+                        miette::bail!("worker enrollment runs locally");
+                    }
+                    return enroll::worker(local).into_diagnostic();
                 }
             };
-            kapella_job_info::WorkerDecision::new(duration, false)
-                .unwrap_or_else(|e| panic!("{}", e.chain()));
+            kapella_job_info::WorkerDecision::new(duration, false).into_diagnostic()?;
             IpcRequest::Worker {
                 name: worker,
                 duration,
@@ -106,50 +127,41 @@ async fn main() {
 
     let mut ipc = connect(args.socket.as_deref(), &personal, Path::new(system))
         .await
-        .unwrap_or_else(|(path, error)| {
-            panic!(
-                "failed to connect to IPC socket ({}): {}",
-                path.display(),
-                error.chain()
-            )
-        });
+        .map_err(|(path, error)| diagnostic::socket(path, error))?;
 
-    if interactive {
-        let IpcRequest::Errors(query) = request else {
-            unreachable!()
-        };
-        tui::run(ipc, query)
-            .await
-            .unwrap_or_else(|e| panic!("{}", e.chain()));
-        return;
+    if let IpcRequest::Errors(query @ ErrorQuery::OpenFeed(_)) = request {
+        return tui::run(ipc, query).await;
     }
     write_value(&mut ipc, &request)
         .await
-        .unwrap_or_else(|error| {
-            panic!("failed to send ipc request: {}", error.chain());
-        });
-    let response: IpcResponse = read_value(&mut ipc).await.unwrap_or_else(|error| {
-        panic!("failed to read ipc response: {}", error.chain());
-    });
+        .into_diagnostic()
+        .wrap_err("cannot send IPC request")?;
+    let response: IpcResponse = read_value(&mut ipc)
+        .await
+        .into_diagnostic()
+        .wrap_err("cannot read IPC response")?;
 
     match response {
-        IpcResponse::Errors(report) => {
-            errors::show(report).unwrap_or_else(|e| panic!("{}", e.chain()))
-        }
+        IpcResponse::Errors(report) => errors::show(report).into_diagnostic()?,
         IpcResponse::WorkerRequested { name, decision } => {
             let confirm = async {
                 loop {
                     write_value(&mut ipc, &IpcRequest::Status)
                         .await
-                        .map_err(io::Error::other)?;
-                    let status = read_value(&mut ipc).await.map_err(io::Error::other)?;
-                    let IpcResponse::Status { workers, .. } = status else {
-                        return Err(io::Error::other("expected status"));
+                        .into_diagnostic()?;
+                    let status = read_value(&mut ipc).await.into_diagnostic()?;
+                    let workers = match status {
+                        IpcResponse::Status { workers, .. } => workers,
+                        IpcResponse::Err {
+                            message,
+                            diagnostic,
+                        } => return Err(diagnostic::remote(message, diagnostic)),
+                        _ => return Err(miette::miette!("expected worker status")),
                     };
                     let worker = workers
                         .into_iter()
                         .find(|w| w.name == name)
-                        .ok_or_else(|| io::Error::other("worker missing from status"))?;
+                        .ok_or_else(|| miette::miette!("worker missing from status"))?;
                     if worker.last_applied == Some(decision) {
                         return Ok("confirmed");
                     }
@@ -161,12 +173,11 @@ async fn main() {
             };
             let state = tokio::time::timeout(std::time::Duration::from_secs(4), confirm)
                 .await
-                .unwrap_or(Ok("queued; awaiting worker confirmation"))
-                .unwrap_or_else(|e| panic!("{}", e.chain()));
-            println!("{name}: {state}");
+                .unwrap_or(Ok("queued; awaiting worker confirmation"))?;
+            writeln!(io::stdout().lock(), "{name}: {state}").into_diagnostic()?;
         }
         IpcResponse::Ok { message } => {
-            println!("{message}");
+            writeln!(io::stdout().lock(), "{message}").into_diagnostic()?;
         }
         IpcResponse::Status {
             pending,
@@ -186,17 +197,18 @@ async fn main() {
                 "done": done,
                 "failed": failed,
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&status).unwrap_or_else(|error| {
-                    panic!("failed to serialize status json: {}", error.chain());
-                })
-            );
+            let mut out = io::stdout().lock();
+            serde_json::to_writer_pretty(&mut out, &status)
+                .into_diagnostic()
+                .wrap_err("cannot write status JSON")?;
+            writeln!(out).into_diagnostic()?;
         }
-        IpcResponse::Err { message } => {
-            panic!("{message}");
-        }
+        IpcResponse::Err {
+            message,
+            diagnostic,
+        } => return Err(diagnostic::remote(message, diagnostic)),
     }
+    Ok(())
 }
 
 /// Kapella client CLI

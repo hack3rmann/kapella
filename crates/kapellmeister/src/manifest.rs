@@ -10,8 +10,12 @@ use tokio::io::AsyncReadExt;
 pub enum ManifestError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    #[error(transparent)]
-    Toml(#[from] toml::de::Error),
+    #[error("invalid job manifest {}", path.display())]
+    Toml {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
     #[error("cannot resolve job directory {}", path.display())]
     Resolve {
         path: PathBuf,
@@ -87,7 +91,7 @@ impl LoadedManifest {
                     source,
                 })?;
         let toml_path = toml_dir.join("Kapella.toml");
-        if !fs::try_exists(&toml_path).await.unwrap_or(false) {
+        if !fs::try_exists(&toml_path).await? {
             return Err(ManifestError::MissingManifest {
                 path: toml_dir.clone(),
             });
@@ -98,7 +102,11 @@ impl LoadedManifest {
         fs::File::from_std(open_file(&dir, Path::new("Kapella.toml"))?)
             .read_to_string(&mut raw)
             .await?;
-        let manifest: KapellaManifest = toml::from_str(&raw)?;
+        let manifest: KapellaManifest =
+            toml::from_str(&raw).map_err(|source| ManifestError::Toml {
+                path: toml_path.clone(),
+                source,
+            })?;
 
         if !relative(Path::new(&manifest.env.id))
             || Path::new(&manifest.env.id).components().count() != 1
@@ -206,7 +214,7 @@ dataset = []
         fs::write(&file, manifest.replace("[env]", "[env]\nvariables = {}")).await?;
         assert!(matches!(
             LoadedManifest::load(root.path()).await,
-            Err(ManifestError::Toml(_))
+            Err(ManifestError::Toml { .. })
         ));
         Ok(())
     }

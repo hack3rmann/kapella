@@ -13,21 +13,36 @@ use crate::{
 };
 use clap::Parser;
 use display_error_chain::ErrorChainExt as _;
-use kapella_runtime_dir::runtime_dir;
-use kapella_store::Store;
-use std::{
-    fs::{self, File},
-    path::PathBuf,
-};
-use tokio::{
-    io, select,
-    signal::unix::SignalKind,
-    task::{JoinError, JoinHandle},
-    try_join,
-};
+use kapella_store::{Store, StoreError};
+use std::{path::PathBuf, process::ExitCode};
+use thiserror::Error;
+use tokio::{io, select, signal::unix::SignalKind, task::JoinSet, try_join};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
-use waywe_daemonize::Daemonize;
+
+#[derive(Debug, Error)]
+enum DaemonError {
+    #[error("cannot read SSH host key {}", path.display())]
+    ReadKey {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("cannot decode SSH host key")]
+    DecodeKey(#[source] russh::keys::Error),
+    #[error("cannot open store {}", path.display())]
+    OpenStore {
+        path: PathBuf,
+        #[source]
+        source: StoreError,
+    },
+    #[error("cannot resume leased items")]
+    Resume(#[source] StoreError),
+    #[error("daemon task failed")]
+    Join(#[from] tokio::task::JoinError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
 
 /// Distributed computation orchestrator
 #[derive(Parser, Debug)]
@@ -44,35 +59,35 @@ struct Args {
     pub store: PathBuf,
 }
 
-fn main() {
+#[tokio::main]
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
-
-    // _detach();
-
-    start();
+    match start(Args::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            error!(error = %error.chain(), "kapellmeister failed");
+            ExitCode::FAILURE
+        }
+    }
 }
 
-#[tokio::main]
-async fn start() {
-    let args = Args::parse();
-
-    let key = tokio::fs::read_to_string(args.host_key)
+async fn start(args: Args) -> Result<(), DaemonError> {
+    let key = tokio::fs::read_to_string(&args.host_key)
         .await
-        .unwrap_or_else(|e| panic!("read SSH host key: {}", e.chain()));
-    let key = russh::keys::decode_secret_key(&key, None)
-        .unwrap_or_else(|e| panic!("decode SSH host key: {}", e.chain()));
-    let mut store = Store::open(&args.store).await.unwrap_or_else(|error| {
-        panic!(
-            "failed to open store {}: {}",
-            args.store.display(),
-            error.chain()
-        );
-    });
-    let resumed = store.resume_leased().await.unwrap_or_else(|error| {
-        panic!("failed to resume leased items: {}", error.chain());
-    });
+        .map_err(|source| DaemonError::ReadKey {
+            path: args.host_key,
+            source,
+        })?;
+    let key = russh::keys::decode_secret_key(&key, None).map_err(DaemonError::DecodeKey)?;
+    let mut store = Store::open(&args.store)
+        .await
+        .map_err(|source| DaemonError::OpenStore {
+            path: args.store,
+            source,
+        })?;
+    let resumed = store.resume_leased().await.map_err(DaemonError::Resume)?;
     if resumed > 0 {
         info!(resumed, "requeued leased items after restart");
     }
@@ -80,38 +95,45 @@ async fn start() {
     let (cmd_tx, cmd_rx) = flume::bounded(32);
     let (reply_tx, reply_rx) = flume::bounded(32);
     let (result_tx, result_rx) = flume::bounded(32);
-    let (register_tx, register_rx) = flume::bounded(32);
+    // A command can produce a reply as soon as its waiter is registered.
+    let (register_tx, register_rx) = flume::bounded(0);
 
     let cancel = CancellationToken::new();
     let demux = DemuxClient::new(register_tx);
 
-    let actor = tokio::spawn(store::run_actor(
-        store,
-        cmd_rx,
-        reply_tx,
-        result_rx,
-        cancel.child_token(),
-    ));
-    let demux_task = tokio::spawn(store::run_demux(
-        reply_rx,
-        register_rx,
-        cancel.child_token(),
-    ));
-    let main = tokio::spawn(listen(
+    let mut tasks = JoinSet::new();
+    let actor_token = cancel.child_token();
+    tasks.spawn(async move {
+        store::run_actor(store, cmd_rx, reply_tx, result_rx, actor_token).await;
+        Ok(())
+    });
+    let demux_token = cancel.child_token();
+    tasks.spawn(async move {
+        store::run_demux(reply_rx, register_rx, demux_token).await;
+        Ok(())
+    });
+    tasks.spawn(listen(
         key,
         args.workers_dir,
-        cancel.clone(),
+        cancel.child_token(),
         cmd_tx,
         demux,
         result_tx,
     ));
 
-    if let Err(error) = wait_main(cancel, main).await {
-        error!(error = %error.chain(), "main task failed");
+    let mut outcome = select! {
+        Some(result) = tasks.join_next() => result.map_err(DaemonError::from).and_then(|r| r.map_err(Into::into)),
+        signal = signals() => signal.map(|signal| info!(?signal, "shutting down")).map_err(Into::into),
+    };
+    cancel.cancel();
+    while let Some(result) = tasks.join_next().await {
+        outcome = outcome.and(
+            result
+                .map_err(DaemonError::from)
+                .and_then(|r| r.map_err(Into::into)),
+        );
     }
-
-    let _ = actor.await;
-    let _ = demux_task.await;
+    outcome
 }
 
 async fn listen(
@@ -129,51 +151,18 @@ async fn listen(
     .map(|_| ())
 }
 
-async fn wait_main<T>(cancel: CancellationToken, mut join: JoinHandle<T>) -> Result<T, JoinError> {
-    let mut enable_stop_signal = true;
-
-    loop {
-        select! {
-            result = &mut join => {
-                info!("the daemon has finished");
-                break result;
-            }
-            signal = signals(), if enable_stop_signal => {
-                info!(?signal, "got stop signal, shutting down the daemon");
-
-                cancel.cancel();
-                enable_stop_signal = false;
-            }
-        }
-    }
-}
-
-async fn signals() -> SignalKind {
+async fn signals() -> io::Result<SignalKind> {
     use tokio::signal::unix::signal;
 
-    let mut int = signal(SignalKind::interrupt()).unwrap();
-    let mut quit = signal(SignalKind::quit()).unwrap();
-    let mut hup = signal(SignalKind::hangup()).unwrap();
-    let mut term = signal(SignalKind::terminate()).unwrap();
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut quit = signal(SignalKind::quit())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
 
-    select! {
+    Ok(select! {
         _ = int.recv() => SignalKind::interrupt(),
         _ = quit.recv() => SignalKind::quit(),
         _ = hup.recv() => SignalKind::hangup(),
         _ = term.recv() => SignalKind::terminate(),
-    }
-}
-
-fn _detach() {
-    fs::create_dir_all(runtime_dir()).unwrap();
-
-    let stdout = File::create(runtime_dir().join("stdout.log")).unwrap();
-    let stderr = File::create(runtime_dir().join("stderr.log")).unwrap();
-
-    Daemonize::default()
-        .pid_file(runtime_dir().join("daemon.pid"))
-        .stdout(stdout)
-        .stderr(stderr)
-        .start()
-        .unwrap();
+    })
 }
